@@ -1,0 +1,37 @@
+[relay]
+offset_file = "offsets.json"
+flush_offsets_every_ms = 5000
+client_id = "hermes"
+retry_backoff_ms = 1000
+metadata_timeout_ms = 10000
+queue_timeout_ms = 30000
+
+[source]
+bootstrap_servers = "source-kafka-1:9092,source-kafka-2:9092"
+
+[source.properties]
+# security.protocol = "SASL_SSL"
+# sasl.mechanism = "SCRAM-SHA-512"
+# sasl.username = "source-user"
+# sasl.password = "source-password"
+
+[destination]
+bootstrap_servers = "destination-kafka-1:9092,destination-kafka-2:9092"
+
+[destination.properties]
+# security.protocol = "SASL_SSL"
+# sasl.mechanism = "SCRAM-SHA-512"
+# sasl.username = "destination-user"
+# sasl.password = "destination-password"
+
+[[topics]]
+name = "orders-replay"
+source_topic = "orders"
+destination_topic = "orders-replica"
+initial_offset = "earliest"
+
+[[topics]]
+name = "payments-live"
+source_topic = "payments"
+destination_topic = "payments-dr"
+initial_offset = "latest"

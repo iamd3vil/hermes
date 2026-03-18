@@ -1,0 +1,130 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+#[derive(Debug)]
+pub struct OffsetStore {
+    path: PathBuf,
+    state: Mutex<StoreState>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct OffsetFile {
+    #[serde(default)]
+    mappings: BTreeMap<String, BTreeMap<i32, i64>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StoreState {
+    mappings: BTreeMap<String, BTreeMap<i32, i64>>,
+    dirty: bool,
+    version: u64,
+}
+
+impl OffsetStore {
+    pub async fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await.with_context(|| {
+                format!("failed to create offset directory {}", parent.display())
+            })?;
+        }
+
+        let state = match tokio::fs::read_to_string(&path).await {
+            Ok(contents) => serde_json::from_str::<OffsetFile>(&contents)
+                .with_context(|| format!("failed to parse offset file {}", path.display()))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => OffsetFile::default(),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to read offset file {}", path.display()));
+            }
+        };
+
+        Ok(Self {
+            path,
+            state: Mutex::new(StoreState {
+                mappings: state.mappings,
+                dirty: false,
+                version: 0,
+            }),
+        })
+    }
+
+    pub async fn get(&self, mapping_id: &str, partition: i32) -> Option<i64> {
+        let state = self.state.lock().await;
+        state
+            .mappings
+            .get(mapping_id)
+            .and_then(|partitions| partitions.get(&partition))
+            .copied()
+    }
+
+    pub async fn set(&self, mapping_id: &str, partition: i32, next_offset: i64) {
+        let mut state = self.state.lock().await;
+        let offset_changed = state
+            .mappings
+            .entry(mapping_id.to_string())
+            .or_default()
+            .insert(partition, next_offset)
+            != Some(next_offset);
+
+        if offset_changed {
+            state.dirty = true;
+            state.version = state.version.wrapping_add(1);
+        }
+    }
+
+    pub async fn flush(&self) -> Result<()> {
+        let (snapshot, snapshot_version) = {
+            let state = self.state.lock().await;
+            if !state.dirty {
+                return Ok(());
+            }
+
+            (
+                OffsetFile {
+                    mappings: state.mappings.clone(),
+                },
+                state.version,
+            )
+        };
+
+        let serialized =
+            serde_json::to_vec_pretty(&snapshot).context("failed to serialize offsets")?;
+
+        let temp_path = self.temp_path();
+        tokio::fs::write(&temp_path, &serialized)
+            .await
+            .with_context(|| format!("failed to write offset temp file {}", temp_path.display()))?;
+        tokio::fs::rename(&temp_path, &self.path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to replace offset file {} with {}",
+                    self.path.display(),
+                    temp_path.display()
+                )
+            })?;
+
+        let mut state = self.state.lock().await;
+        if state.version == snapshot_version {
+            state.dirty = false;
+        }
+
+        Ok(())
+    }
+
+    fn temp_path(&self) -> PathBuf {
+        let mut temp = self.path.clone();
+        let extension = match self.path.extension().and_then(|value| value.to_str()) {
+            Some(existing) => format!("{existing}.tmp"),
+            None => "tmp".to_string(),
+        };
+        temp.set_extension(extension);
+        temp
+    }
+}
