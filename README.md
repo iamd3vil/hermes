@@ -26,13 +26,13 @@ Hermes currently provides at-least-once delivery.
 
 For each partition:
 
-1. consume a message from the source topic partition
-2. produce it to the destination topic partition
-3. wait for the destination broker ack
-4. update the in-memory next offset
+1. consume from the source topic partition and allow a bounded number of messages to be in flight
+2. produce each message to the matching destination topic partition asynchronously
+3. advance the in-memory next offset only after earlier produces for that partition are acknowledged
+4. stop reading new messages when the per-partition or global in-flight limits are reached
 5. flush offsets to disk periodically
 
-If the process crashes after a successful produce but before the next offset flush, some messages may be replayed after restart. That can create duplicates, but it avoids losing acknowledged messages.
+If the process crashes after a successful produce but before the next offset flush, some messages may be replayed after restart. That can create duplicates, but it avoids losing acknowledged messages. On shutdown, Hermes stops consuming new messages, finishes whatever in-flight deliveries are already acknowledged, cancels unacknowledged retries so they are replayed on restart, and then performs a final offset flush.
 
 ## How it works
 
@@ -55,6 +55,8 @@ Example:
 [relay]
 offset_file = "offsets.json"
 flush_offsets_every_ms = 5000
+max_in_flight_per_partition = 1024
+max_in_flight_bytes = 67108864
 client_id = "hermes"
 retry_backoff_ms = 1000
 metadata_timeout_ms = 10000
@@ -97,8 +99,10 @@ initial_offset = "latest"
 
 - `offset_file`: local JSON file used to persist offsets
 - `flush_offsets_every_ms`: how often in-memory offsets are flushed to disk
+- `max_in_flight_per_partition`: max produced-but-uncommitted messages allowed per source partition relay
+- `max_in_flight_bytes`: global byte budget for detached in-flight messages across all partitions
 - `client_id`: base client identifier used for Kafka clients
-- `retry_backoff_ms`: retry delay after consumer receive errors
+- `retry_backoff_ms`: retry delay after consumer receive errors and produce retry attempts
 - `metadata_timeout_ms`: timeout used when fetching topic metadata
 - `queue_timeout_ms`: producer queue timeout passed to `rdkafka`
 
@@ -108,6 +112,57 @@ initial_offset = "latest"
 - `properties`: extra librdkafka properties passed through as-is
 
 Use `properties` for SASL, TLS, timeouts, or other cluster-specific settings.
+
+For throughput tuning, producer-side properties such as `linger.ms`, `batch.num.messages`, and `batch.size`, plus consumer-side fetch properties such as `fetch.min.bytes` and `fetch.wait.max.ms`, can be passed through here.
+
+By default, Hermes does not enable producer idempotence. When idempotence is off and you do not override it, Hermes sets `max.in.flight.requests.per.connection = 1` to preserve partition ordering across retries while still allowing async batching.
+
+### Fast throughput example
+
+For high-throughput relays, a config like this is a good starting point:
+
+You can start from `hermes.fast.toml.example`.
+
+```toml
+[relay]
+offset_file = "offsets.json"
+flush_offsets_every_ms = 1000
+max_in_flight_per_partition = 8192
+max_in_flight_bytes = 134217728
+client_id = "hermes-fast"
+retry_backoff_ms = 500
+metadata_timeout_ms = 10000
+queue_timeout_ms = 30000
+
+[source]
+bootstrap_servers = "source-kafka-1:9092,source-kafka-2:9092"
+
+[source.properties]
+"fetch.min.bytes" = "65536"
+"fetch.wait.max.ms" = "25"
+"queued.min.messages" = "100000"
+"queued.max.messages.kbytes" = "262144"
+
+[destination]
+bootstrap_servers = "destination-kafka-1:9092,destination-kafka-2:9092"
+
+[destination.properties]
+acks = "1"
+"max.in.flight.requests.per.connection" = "1"
+"linger.ms" = "50"
+"batch.num.messages" = "50000"
+"batch.size" = "1048576"
+"queue.buffering.max.kbytes" = "1048576"
+"compression.type" = "none"
+
+[[topics]]
+name = "orders-fast"
+source_topic = "orders"
+destination_topic = "orders-replica"
+initial_offset = "earliest"
+```
+
+This favors throughput over durability and latency. In particular, `acks = "1"` lowers destination durability compared with `acks = "all"`, `linger.ms = "50"` allows the producer to hold messages briefly to form larger batches, and `max.in.flight.requests.per.connection = "1"` keeps retry ordering safe without turning the relay loop back into a synchronous per-message producer.
 
 ### `[[topics]]`
 
@@ -184,6 +239,7 @@ RUST_LOG=debug cargo run -- --config hermes.toml
 - Destination topics should usually be created ahead of time.
 - Destination topics must have at least as many partitions as source topics.
 - Messages can be duplicated after crashes because offsets flush periodically.
+- The default non-idempotent producer path keeps partition ordering safe by setting `max.in.flight.requests.per.connection = 1` unless you override it.
 - Message key, payload, timestamp, and headers are forwarded.
 - Offset persistence is local to the process host unless the offset file is placed on shared durable storage.
 

@@ -1,6 +1,8 @@
 [relay]
 offset_file = "offsets.json"
 flush_offsets_every_ms = 5000
+max_in_flight_per_partition = 1024
+max_in_flight_bytes = 67108864
 client_id = "hermes"
 retry_backoff_ms = 1000
 metadata_timeout_ms = 10000
@@ -23,6 +25,7 @@ bootstrap_servers = "destination-kafka-1:9092,destination-kafka-2:9092"
 # sasl.mechanism = "SCRAM-SHA-512"
 # sasl.username = "destination-user"
 # sasl.password = "destination-password"
+# max.in.flight.requests.per.connection = "1"
 
 [[topics]]
 name = "orders-replay"

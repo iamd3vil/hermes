@@ -1,0 +1,36 @@
+[relay]
+offset_file = "offsets.json"
+flush_offsets_every_ms = 1000
+max_in_flight_per_partition = 8192
+max_in_flight_bytes = 134217728
+client_id = "hermes-fast"
+retry_backoff_ms = 500
+metadata_timeout_ms = 10000
+queue_timeout_ms = 30000
+
+[source]
+bootstrap_servers = "source-kafka-1:9092,source-kafka-2:9092"
+
+[source.properties]
+"fetch.min.bytes" = "65536"
+"fetch.wait.max.ms" = "25"
+"queued.min.messages" = "100000"
+"queued.max.messages.kbytes" = "262144"
+
+[destination]
+bootstrap_servers = "destination-kafka-1:9092,destination-kafka-2:9092"
+
+[destination.properties]
+acks = "1"
+"max.in.flight.requests.per.connection" = "1"
+"linger.ms" = "50"
+"batch.num.messages" = "50000"
+"batch.size" = "1048576"
+"queue.buffering.max.kbytes" = "1048576"
+"compression.type" = "none"
+
+[[topics]]
+name = "orders-fast"
+source_topic = "orders"
+destination_topic = "orders-replica"
+initial_offset = "earliest"

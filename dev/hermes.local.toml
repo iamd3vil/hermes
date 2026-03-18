@@ -1,0 +1,25 @@
+[relay]
+offset_file = "target/hermes-local-offsets.json"
+flush_offsets_every_ms = 1000
+max_in_flight_per_partition = 1024
+max_in_flight_bytes = 67108864
+client_id = "hermes-local"
+retry_backoff_ms = 500
+metadata_timeout_ms = 10000
+queue_timeout_ms = 30000
+
+[source]
+bootstrap_servers = "localhost:29092"
+
+[destination]
+bootstrap_servers = "localhost:39092"
+
+[destination.properties]
+"linger.ms" = "20"
+"batch.num.messages" = "10000"
+
+[[topics]]
+name = "local-orders"
+source_topic = "orders-local"
+destination_topic = "orders-replica-local"
+initial_offset = "earliest"

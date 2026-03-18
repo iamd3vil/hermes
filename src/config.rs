@@ -49,6 +49,10 @@ pub struct RelayConfig {
     pub offset_file: PathBuf,
     #[serde(default = "default_flush_offsets_every_ms")]
     pub flush_offsets_every_ms: u64,
+    #[serde(default = "default_max_in_flight_per_partition")]
+    pub max_in_flight_per_partition: usize,
+    #[serde(default = "default_max_in_flight_bytes")]
+    pub max_in_flight_bytes: usize,
     #[serde(default = "default_client_id")]
     pub client_id: String,
     #[serde(default = "default_retry_backoff_ms")]
@@ -64,6 +68,8 @@ impl Default for RelayConfig {
         Self {
             offset_file: default_offset_file(),
             flush_offsets_every_ms: default_flush_offsets_every_ms(),
+            max_in_flight_per_partition: default_max_in_flight_per_partition(),
+            max_in_flight_bytes: default_max_in_flight_bytes(),
             client_id: default_client_id(),
             retry_backoff_ms: default_retry_backoff_ms(),
             metadata_timeout_ms: default_metadata_timeout_ms(),
@@ -117,6 +123,23 @@ impl AppConfig {
         ensure!(
             !self.topics.is_empty(),
             "config must contain at least one topic mapping"
+        );
+        ensure!(
+            self.relay.flush_offsets_every_ms > 0,
+            "relay.flush_offsets_every_ms must be greater than 0"
+        );
+        ensure!(
+            self.relay.max_in_flight_per_partition > 0,
+            "relay.max_in_flight_per_partition must be greater than 0"
+        );
+        ensure!(
+            self.relay.max_in_flight_bytes > 0,
+            "relay.max_in_flight_bytes must be greater than 0"
+        );
+        ensure!(
+            self.relay.max_in_flight_bytes <= u32::MAX as usize,
+            "relay.max_in_flight_bytes must be <= {}",
+            u32::MAX
         );
 
         let mut mapping_ids = BTreeSet::new();
@@ -209,6 +232,14 @@ fn default_offset_file() -> PathBuf {
 
 fn default_client_id() -> String {
     "hermes".to_string()
+}
+
+fn default_max_in_flight_per_partition() -> usize {
+    1024
+}
+
+fn default_max_in_flight_bytes() -> usize {
+    64 * 1024 * 1024
 }
 
 fn default_flush_offsets_every_ms() -> u64 {
