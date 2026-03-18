@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,6 +28,10 @@ pub struct TopicMapping {
     pub source_topic: String,
     pub destination_topic: String,
     pub initial_offset: InitialOffset,
+    #[serde(skip)]
+    mapping_id: String,
+    #[serde(skip)]
+    sanitized_mapping_id: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -88,6 +93,7 @@ impl AppConfig {
         let mut config: AppConfig = toml::from_str(&config_text)
             .with_context(|| format!("failed to parse config file {}", config_path.display()))?;
 
+        config.populate_topic_mapping_ids();
         config.resolve_relative_paths(config_path)?;
         config.validate()?;
 
@@ -155,40 +161,54 @@ impl AppConfig {
 
             let mapping_id = mapping.mapping_id();
             ensure!(
-                mapping_ids.insert(mapping_id.clone()),
+                mapping_ids.insert(mapping_id.to_owned()),
                 "duplicate topic mapping id `{mapping_id}`; set a unique `name` per mapping"
             );
 
-            if let InitialOffset::Absolute(offset) = mapping.initial_offset {
-                ensure!(offset >= 0, "absolute initial offsets must be >= 0");
+            if let InitialOffset::Absolute(offset) = &mapping.initial_offset {
+                ensure!(*offset >= 0, "absolute initial offsets must be >= 0");
             }
         }
 
         Ok(())
     }
+
+    fn populate_topic_mapping_ids(&mut self) {
+        for mapping in &mut self.topics {
+            mapping.populate_ids();
+        }
+    }
 }
 
 impl TopicMapping {
-    pub fn mapping_id(&self) -> String {
-        self.name
-            .clone()
-            .unwrap_or_else(|| format!("{}__to__{}", self.source_topic, self.destination_topic))
+    pub fn mapping_id(&self) -> &str {
+        &self.mapping_id
     }
 
-    pub fn sanitized_mapping_id(&self) -> String {
-        sanitize_identifier(&self.mapping_id())
+    pub fn sanitized_mapping_id(&self) -> &str {
+        &self.sanitized_mapping_id
+    }
+
+    fn populate_ids(&mut self) {
+        self.mapping_id = self
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("{}__to__{}", self.source_topic, self.destination_topic));
+        self.sanitized_mapping_id = sanitize_identifier(&self.mapping_id);
+    }
+}
+
+impl fmt::Display for InitialOffset {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Named(InitialOffsetKeyword::Earliest) => formatter.write_str("earliest"),
+            Self::Named(InitialOffsetKeyword::Latest) => formatter.write_str("latest"),
+            Self::Absolute(offset) => write!(formatter, "{offset}"),
+        }
     }
 }
 
 impl InitialOffset {
-    pub fn describe(&self) -> String {
-        match self {
-            Self::Named(InitialOffsetKeyword::Earliest) => "earliest".to_string(),
-            Self::Named(InitialOffsetKeyword::Latest) => "latest".to_string(),
-            Self::Absolute(offset) => offset.to_string(),
-        }
-    }
-
     pub fn to_rdkafka_offset(&self) -> rdkafka::Offset {
         match self {
             Self::Named(InitialOffsetKeyword::Earliest) => rdkafka::Offset::Beginning,
@@ -208,21 +228,24 @@ pub fn synthetic_group_id(client_id: &str, mapping: &TopicMapping, partition: i3
 }
 
 fn sanitize_identifier(value: &str) -> String {
-    let sanitized: String = value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let mut sanitized = String::with_capacity(value.len());
+    let mut has_non_dash = false;
 
-    if sanitized.trim_matches('-').is_empty() {
-        "hermes".to_string()
-    } else {
+    for ch in value.chars() {
+        let sanitized_ch = if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            ch
+        } else {
+            '-'
+        };
+
+        has_non_dash |= sanitized_ch != '-';
+        sanitized.push(sanitized_ch);
+    }
+
+    if has_non_dash {
         sanitized
+    } else {
+        "hermes".to_string()
     }
 }
 

@@ -65,16 +65,18 @@ impl OffsetStore {
 
     pub async fn set(&self, mapping_id: &str, partition: i32, next_offset: i64) {
         let mut state = self.state.lock().await;
-        let offset_changed = state
-            .mappings
-            .entry(mapping_id.to_string())
-            .or_default()
-            .insert(partition, next_offset)
-            != Some(next_offset);
+        let offset_changed = match state.mappings.get_mut(mapping_id) {
+            Some(partitions) => partitions.insert(partition, next_offset) != Some(next_offset),
+            None => {
+                let mut partitions = BTreeMap::new();
+                partitions.insert(partition, next_offset);
+                state.mappings.insert(mapping_id.to_owned(), partitions);
+                true
+            }
+        };
 
         if offset_changed {
-            state.dirty = true;
-            state.version = state.version.wrapping_add(1);
+            mark_dirty(&mut state);
         }
     }
 
@@ -127,4 +129,9 @@ impl OffsetStore {
         temp.set_extension(extension);
         temp
     }
+}
+
+fn mark_dirty(state: &mut StoreState) {
+    state.dirty = true;
+    state.version = state.version.wrapping_add(1);
 }

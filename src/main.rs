@@ -1,6 +1,7 @@
 mod config;
 mod offsets;
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -22,6 +23,7 @@ use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 const DEFAULT_CONFIG_PATH: &str = "hermes.toml";
+type DeliveryFuture = BoxFuture<'static, Result<DeliveryOutcome>>;
 
 #[derive(Debug, Options)]
 struct CliOptions {
@@ -91,12 +93,12 @@ async fn main() -> Result<()> {
             destination_topic = %mapping.destination_topic,
             source_partitions = source_partition_count,
             destination_partitions = destination_partition_count,
-            initial_offset = %mapping.initial_offset.describe(),
+            initial_offset = %mapping.initial_offset,
             "validated topic mapping"
         );
 
         for partition in 0..source_partition_count {
-            let stored_offset = offset_store.get(&mapping.mapping_id(), partition).await;
+            let stored_offset = offset_store.get(mapping.mapping_id(), partition).await;
             let start_offset = stored_offset
                 .map(Offset::Offset)
                 .unwrap_or_else(|| mapping.initial_offset.to_rdkafka_offset());
@@ -182,24 +184,19 @@ async fn run_partition_relay(
 ) -> Result<()> {
     let consumer = build_partition_consumer(&config, &mapping, partition, start_offset)?;
     let mapping_id = mapping.mapping_id();
-    let mut in_flight = FuturesOrdered::<BoxFuture<'static, Result<DeliveryOutcome>>>::new();
+    let relay_target = std::sync::Arc::new(RelayTarget::new(&mapping));
+    let mut in_flight = FuturesOrdered::<DeliveryFuture>::new();
     let mut shutting_down = false;
 
     loop {
         while in_flight.len() >= config.max_in_flight_per_partition {
-            persist_delivery_outcome(
-                &mapping_id,
-                partition,
-                &offset_store,
-                next_delivery_outcome(&mut in_flight).await?,
-            )
-            .await;
+            drain_next_delivery(mapping_id, partition, &offset_store, &mut in_flight).await?;
         }
 
         if shutting_down {
             match in_flight.next().await {
                 Some(outcome) => {
-                    persist_delivery_outcome(&mapping_id, partition, &offset_store, outcome?).await;
+                    persist_delivery_outcome(mapping_id, partition, &offset_store, outcome?).await;
                     continue;
                 }
                 None => {
@@ -213,19 +210,13 @@ async fn run_partition_relay(
             biased;
 
             shutdown_result = shutdown.changed() => {
-                match shutdown_result {
-                    Ok(()) if *shutdown.borrow() => {
-                        shutting_down = true;
-                        info!(mapping = %mapping_id, partition, in_flight = in_flight.len(), "shutdown requested; draining in-flight messages");
-                    }
-                    Ok(()) => {}
-                    Err(_) => {
-                        shutting_down = true;
-                    }
+                if shutdown_requested(shutdown_result, &shutdown) {
+                    shutting_down = true;
+                    info!(mapping = %mapping_id, partition, in_flight = in_flight.len(), "shutdown requested; draining in-flight messages");
                 }
             }
             delivery_result = next_delivery_outcome(&mut in_flight), if !in_flight.is_empty() => {
-                persist_delivery_outcome(&mapping_id, partition, &offset_store, delivery_result?).await;
+                persist_delivery_outcome(mapping_id, partition, &offset_store, delivery_result?).await;
             }
             message = consumer.recv() => {
                 let message = match message {
@@ -255,21 +246,14 @@ async fn run_partition_relay(
                         biased;
 
                         shutdown_result = shutdown.changed() => {
-                            match shutdown_result {
-                                Ok(()) if *shutdown.borrow() => {
-                                    shutting_down = true;
-                                    info!(mapping = %mapping_id, partition, in_flight = in_flight.len(), "shutdown requested while waiting for in-flight byte budget");
-                                    break None;
-                                }
-                                Ok(()) => {}
-                                Err(_) => {
-                                    shutting_down = true;
-                                    break None;
-                                }
+                            if shutdown_requested(shutdown_result, &shutdown) {
+                                shutting_down = true;
+                                info!(mapping = %mapping_id, partition, in_flight = in_flight.len(), "shutdown requested while waiting for in-flight byte budget");
+                                break None;
                             }
                         }
                         delivery_result = next_delivery_outcome(&mut in_flight), if !in_flight.is_empty() => {
-                            persist_delivery_outcome(&mapping_id, partition, &offset_store, delivery_result?).await;
+                            persist_delivery_outcome(mapping_id, partition, &offset_store, delivery_result?).await;
                         }
                         permit_result = &mut acquire_permit => {
                             match permit_result {
@@ -286,7 +270,7 @@ async fn run_partition_relay(
 
                 in_flight.push_back(relay_message(
                     producer.clone(),
-                    mapping.clone(),
+                    relay_target.clone(),
                     partition,
                     owned_message,
                     config.queue_timeout,
@@ -301,7 +285,7 @@ async fn run_partition_relay(
 
 fn relay_message(
     producer: FutureProducer,
-    mapping: TopicMapping,
+    target: std::sync::Arc<RelayTarget>,
     partition: i32,
     message: OwnedMessage,
     queue_timeout: Timeout,
@@ -310,7 +294,7 @@ fn relay_message(
     mut shutdown: watch::Receiver<bool>,
 ) -> BoxFuture<'static, Result<DeliveryOutcome>> {
     async move {
-        let mapping_id = mapping.mapping_id();
+        let mapping_id = target.mapping_id.as_str();
         let next_offset = message.offset() + 1;
 
         loop {
@@ -320,7 +304,7 @@ fn relay_message(
             }
 
             let mut record =
-                FutureRecord::<[u8], [u8]>::to(&mapping.destination_topic).partition(partition);
+                FutureRecord::<[u8], [u8]>::to(target.destination_topic.as_str()).partition(partition);
 
             if let Some(payload) = message.payload() {
                 record = record.payload(payload);
@@ -340,10 +324,12 @@ fn relay_message(
 
             match tokio::select! {
                 delivery_result = &mut send_future => Some(delivery_result),
-                shutdown_result = shutdown.changed() => match shutdown_result {
-                    Ok(()) if *shutdown.borrow() => None,
-                    Ok(()) => continue,
-                    Err(_) => None,
+                shutdown_result = shutdown.changed() => {
+                    if shutdown_requested(shutdown_result, &shutdown) {
+                        None
+                    } else {
+                        continue;
+                    }
                 }
             } {
                 Some(Ok(delivery)) => {
@@ -367,13 +353,9 @@ fn relay_message(
                     );
                     tokio::select! {
                         _ = tokio::time::sleep(retry_backoff) => {}
-                        shutdown_result = shutdown.changed() => match shutdown_result {
-                            Ok(()) if *shutdown.borrow() => {
+                        shutdown_result = shutdown.changed() => {
+                            if shutdown_requested(shutdown_result, &shutdown) {
                                 info!(mapping = %mapping_id, source_partition = partition, source_offset = message.offset(), "shutdown interrupted in-flight produce retry");
-                                return Ok(DeliveryOutcome::Cancelled);
-                            }
-                            Ok(()) => {}
-                            Err(_) => {
                                 return Ok(DeliveryOutcome::Cancelled);
                             }
                         }
@@ -390,12 +372,28 @@ fn relay_message(
 }
 
 async fn next_delivery_outcome(
-    in_flight: &mut FuturesOrdered<BoxFuture<'static, Result<DeliveryOutcome>>>,
+    in_flight: &mut FuturesOrdered<DeliveryFuture>,
 ) -> Result<DeliveryOutcome> {
     match in_flight.next().await {
         Some(result) => result,
         None => Err(anyhow!("relay delivery queue unexpectedly ended")),
     }
+}
+
+async fn drain_next_delivery(
+    mapping_id: &str,
+    partition: i32,
+    offset_store: &OffsetStore,
+    in_flight: &mut FuturesOrdered<DeliveryFuture>,
+) -> Result<()> {
+    persist_delivery_outcome(
+        mapping_id,
+        partition,
+        offset_store,
+        next_delivery_outcome(in_flight).await?,
+    )
+    .await;
+    Ok(())
 }
 
 async fn drain_join_set(join_set: &mut JoinSet<Result<()>>) -> Result<()> {
@@ -461,15 +459,10 @@ fn build_metadata_consumer(
     endpoint: &config::KafkaEndpoint,
     group_id: &str,
 ) -> Result<BaseConsumer> {
-    let mut client_config = ClientConfig::new();
-    client_config.set("bootstrap.servers", &endpoint.bootstrap_servers);
+    let mut client_config = base_client_config(&endpoint.bootstrap_servers);
     client_config.set("group.id", group_id);
-    client_config.set("enable.auto.commit", "false");
-    client_config.set("enable.auto.offset.store", "false");
-
-    for (key, value) in &endpoint.properties {
-        client_config.set(key, value);
-    }
+    configure_manual_consumer(&mut client_config);
+    apply_client_properties(&mut client_config, &endpoint.properties);
 
     client_config
         .create()
@@ -500,8 +493,7 @@ fn fetch_partition_count(consumer: &BaseConsumer, topic: &str, timeout: Duration
 }
 
 fn build_producer(config: &AppConfig) -> Result<FutureProducer> {
-    let mut client_config = ClientConfig::new();
-    client_config.set("bootstrap.servers", &config.destination.bootstrap_servers);
+    let mut client_config = base_client_config(&config.destination.bootstrap_servers);
     client_config.set("client.id", &config.relay.client_id);
 
     let idempotence_enabled = config
@@ -522,9 +514,7 @@ fn build_producer(config: &AppConfig) -> Result<FutureProducer> {
         client_config.set("max.in.flight.requests.per.connection", "1");
     }
 
-    for (key, value) in &config.destination.properties {
-        client_config.set(key, value);
-    }
+    apply_client_properties(&mut client_config, &config.destination.properties);
 
     client_config
         .create()
@@ -537,8 +527,7 @@ fn build_partition_consumer(
     partition: i32,
     start_offset: Offset,
 ) -> Result<StreamConsumer> {
-    let mut client_config = ClientConfig::new();
-    client_config.set("bootstrap.servers", &config.source_bootstrap_servers);
+    let mut client_config = base_client_config(&config.source_bootstrap_servers);
     client_config.set(
         "group.id",
         synthetic_group_id(&config.client_id, mapping, partition),
@@ -552,13 +541,9 @@ fn build_partition_consumer(
             partition
         ),
     );
-    client_config.set("enable.auto.commit", "false");
-    client_config.set("enable.auto.offset.store", "false");
+    configure_manual_consumer(&mut client_config);
     client_config.set("enable.partition.eof", "false");
-
-    for (key, value) in &config.source_properties {
-        client_config.set(key, value);
-    }
+    apply_client_properties(&mut client_config, &config.source_properties);
 
     let consumer: StreamConsumer = client_config.create().with_context(|| {
         format!(
@@ -598,6 +583,23 @@ fn clone_headers(headers: &impl Headers) -> OwnedHeaders {
     owned
 }
 
+fn base_client_config(bootstrap_servers: &str) -> ClientConfig {
+    let mut client_config = ClientConfig::new();
+    client_config.set("bootstrap.servers", bootstrap_servers);
+    client_config
+}
+
+fn configure_manual_consumer(client_config: &mut ClientConfig) {
+    client_config.set("enable.auto.commit", "false");
+    client_config.set("enable.auto.offset.store", "false");
+}
+
+fn apply_client_properties(client_config: &mut ClientConfig, properties: &BTreeMap<String, String>) {
+    for (key, value) in properties {
+        client_config.set(key, value);
+    }
+}
+
 fn kafka_timestamp(timestamp: Timestamp) -> Option<i64> {
     match timestamp {
         Timestamp::NotAvailable => None,
@@ -633,10 +635,8 @@ fn spawn_offset_flush_task(
                     }
                 }
                 shutdown_result = shutdown.changed() => {
-                    match shutdown_result {
-                        Ok(()) if *shutdown.borrow() => break,
-                        Ok(()) => {}
-                        Err(_) => break,
+                    if shutdown_requested(shutdown_result, &shutdown) {
+                        break;
                     }
                 }
             }
@@ -650,6 +650,16 @@ async fn flush_offsets_on_exit(offset_store: &OffsetStore) {
     }
 }
 
+fn shutdown_requested(
+    shutdown_result: std::result::Result<(), watch::error::RecvError>,
+    shutdown: &watch::Receiver<bool>,
+) -> bool {
+    match shutdown_result {
+        Ok(()) => *shutdown.borrow(),
+        Err(_) => true,
+    }
+}
+
 #[derive(Clone)]
 struct TaskConfig {
     client_id: String,
@@ -659,6 +669,20 @@ struct TaskConfig {
     source_properties: std::collections::BTreeMap<String, String>,
     retry_backoff: Duration,
     queue_timeout: Timeout,
+}
+
+struct RelayTarget {
+    mapping_id: String,
+    destination_topic: String,
+}
+
+impl RelayTarget {
+    fn new(mapping: &TopicMapping) -> Self {
+        Self {
+            mapping_id: mapping.mapping_id().to_owned(),
+            destination_topic: mapping.destination_topic.clone(),
+        }
+    }
 }
 
 enum DeliveryOutcome {
