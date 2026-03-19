@@ -280,3 +280,137 @@ fn default_metadata_timeout_ms() -> u64 {
 fn default_queue_timeout_ms() -> u64 {
     30_000
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use rdkafka::Offset;
+
+    use super::{
+        AppConfig, InitialOffset, InitialOffsetKeyword, KafkaEndpoint, RelayConfig, TopicMapping,
+        synthetic_group_id,
+    };
+
+    #[tokio::test]
+    async fn load_resolves_relative_offset_path_and_populates_mapping_ids() {
+        let dir = unique_test_dir("config-load");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config_path = dir.join("hermes.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[relay]
+offset_file = "state/offsets.json"
+
+[source]
+bootstrap_servers = "source:9092"
+
+[destination]
+bootstrap_servers = "destination:9092"
+
+[[topics]]
+source_topic = "orders.raw"
+destination_topic = "orders.relayed"
+initial_offset = "earliest"
+"#,
+        )
+        .unwrap();
+
+        let config = AppConfig::load(&config_path).await.unwrap();
+
+        assert_eq!(
+            config.relay.offset_file,
+            dir.join(Path::new("state/offsets.json"))
+        );
+        assert_eq!(config.topics[0].mapping_id(), "orders.raw__to__orders.relayed");
+        assert_eq!(
+            config.topics[0].sanitized_mapping_id(),
+            "orders.raw__to__orders.relayed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_mapping_ids() {
+        let mut config = sample_config(vec![
+            TopicMapping {
+                name: Some("shared".to_string()),
+                source_topic: "orders-a".to_string(),
+                destination_topic: "orders-out-a".to_string(),
+                initial_offset: InitialOffset::Named(InitialOffsetKeyword::Earliest),
+                mapping_id: String::new(),
+                sanitized_mapping_id: String::new(),
+            },
+            TopicMapping {
+                name: Some("shared".to_string()),
+                source_topic: "orders-b".to_string(),
+                destination_topic: "orders-out-b".to_string(),
+                initial_offset: InitialOffset::Named(InitialOffsetKeyword::Latest),
+                mapping_id: String::new(),
+                sanitized_mapping_id: String::new(),
+            },
+        ]);
+
+        config.populate_topic_mapping_ids();
+        let error = config.validate().unwrap_err().to_string();
+
+        assert!(error.contains("duplicate topic mapping id `shared`"));
+    }
+
+    #[test]
+    fn initial_offset_and_group_id_helpers_use_expected_values() {
+        assert_eq!(InitialOffset::Named(InitialOffsetKeyword::Latest).to_string(), "latest");
+        assert_eq!(InitialOffset::Absolute(42).to_string(), "42");
+        assert!(matches!(
+            InitialOffset::Named(InitialOffsetKeyword::Earliest).to_rdkafka_offset(),
+            Offset::Beginning
+        ));
+        assert!(matches!(
+            InitialOffset::Absolute(42).to_rdkafka_offset(),
+            Offset::Offset(42)
+        ));
+
+        let mut mapping = TopicMapping {
+            name: Some("payments/incoming".to_string()),
+            source_topic: "ignored-source".to_string(),
+            destination_topic: "ignored-destination".to_string(),
+            initial_offset: InitialOffset::Named(InitialOffsetKeyword::Earliest),
+            mapping_id: String::new(),
+            sanitized_mapping_id: String::new(),
+        };
+        mapping.populate_ids();
+
+        assert_eq!(mapping.sanitized_mapping_id(), "payments-incoming");
+        assert_eq!(
+            synthetic_group_id("relay worker", &mapping, 7),
+            "relay-worker-payments-incoming-p7"
+        );
+    }
+
+    fn sample_config(topics: Vec<TopicMapping>) -> AppConfig {
+        AppConfig {
+            relay: RelayConfig::default(),
+            source: KafkaEndpoint {
+                bootstrap_servers: "source:9092".to_string(),
+                properties: Default::default(),
+            },
+            destination: KafkaEndpoint {
+                bootstrap_servers: "destination:9092".to_string(),
+                properties: Default::default(),
+            },
+            topics,
+        }
+    }
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("hermes-{prefix}-{}-{unique}", std::process::id()))
+    }
+}

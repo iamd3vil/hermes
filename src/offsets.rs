@@ -135,3 +135,67 @@ fn mark_dirty(state: &mut StoreState) {
     state.dirty = true;
     state.version = state.version.wrapping_add(1);
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::OffsetStore;
+
+    #[tokio::test]
+    async fn flush_persists_offsets_and_load_round_trips() {
+        let path = unique_test_file("offset-roundtrip");
+        let parent = path.parent().unwrap().to_path_buf();
+
+        let store = OffsetStore::load(&path).await.unwrap();
+        store.set("orders", 0, 11).await;
+        store.set("orders", 1, 19).await;
+        store.flush().await.unwrap();
+
+        let contents = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(contents.contains("\"orders\""));
+        assert!(contents.contains("\"0\": 11"));
+        assert!(contents.contains("\"1\": 19"));
+
+        let reloaded = OffsetStore::load(&path).await.unwrap();
+        assert_eq!(reloaded.get("orders", 0).await, Some(11));
+        assert_eq!(reloaded.get("orders", 1).await, Some(19));
+        assert_eq!(reloaded.get("orders", 2).await, None);
+
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[tokio::test]
+    async fn flush_without_changes_is_a_no_op() {
+        let path = unique_test_file("offset-noop");
+        let parent = path.parent().unwrap().to_path_buf();
+
+        let store = OffsetStore::load(&path).await.unwrap();
+        store.flush().await.unwrap();
+
+        assert!(!path.exists());
+
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn temp_path_appends_tmp_suffix() {
+        let store = OffsetStore {
+            path: PathBuf::from("state/offsets.json"),
+            state: Default::default(),
+        };
+
+        assert_eq!(store.temp_path(), PathBuf::from("state/offsets.json.tmp"));
+    }
+
+    fn unique_test_file(prefix: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("hermes-{prefix}-{}-{unique}", std::process::id()))
+            .join("offsets.json")
+    }
+}

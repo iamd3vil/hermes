@@ -1,0 +1,167 @@
+use std::sync::Arc;
+
+use anyhow::{Result, anyhow, ensure};
+use rdkafka::Offset;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use tracing::{error, info};
+
+use crate::config::AppConfig;
+use crate::kafka::{build_metadata_consumer, build_producer, fetch_partition_count};
+use crate::offsets::OffsetStore;
+use crate::relay::{TaskConfig, run_partition_relay};
+use crate::shutdown::{flush_offsets_on_exit, spawn_offset_flush_task};
+
+pub(crate) async fn run(config_path: &str) -> Result<()> {
+    let config = AppConfig::load(config_path).await?;
+
+    info!(config = %config_path, "loaded relay configuration");
+
+    let offset_store = Arc::new(OffsetStore::load(&config.relay.offset_file).await?);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let offset_flush_task = spawn_offset_flush_task(
+        offset_store.clone(),
+        config.offset_flush_interval(),
+        shutdown_rx.clone(),
+    );
+    let in_flight_bytes = Arc::new(Semaphore::new(config.relay.max_in_flight_bytes));
+    let source_metadata_consumer = build_metadata_consumer(
+        &config.source,
+        &format!("{}-source-metadata", config.relay.client_id),
+    )?;
+    let destination_metadata_consumer = build_metadata_consumer(
+        &config.destination,
+        &format!("{}-destination-metadata", config.relay.client_id),
+    )?;
+    let producer = build_producer(&config)?;
+
+    let mut join_set = JoinSet::new();
+
+    for mapping in &config.topics {
+        let source_partition_count = fetch_partition_count(
+            &source_metadata_consumer,
+            &mapping.source_topic,
+            config.metadata_timeout(),
+        )?;
+        let destination_partition_count = fetch_partition_count(
+            &destination_metadata_consumer,
+            &mapping.destination_topic,
+            config.metadata_timeout(),
+        )?;
+
+        ensure!(
+            destination_partition_count >= source_partition_count,
+            "destination topic {} has {} partitions but source topic {} has {}",
+            mapping.destination_topic,
+            destination_partition_count,
+            mapping.source_topic,
+            source_partition_count
+        );
+
+        info!(
+            mapping = %mapping.mapping_id(),
+            source_topic = %mapping.source_topic,
+            destination_topic = %mapping.destination_topic,
+            source_partitions = source_partition_count,
+            destination_partitions = destination_partition_count,
+            initial_offset = %mapping.initial_offset,
+            "validated topic mapping"
+        );
+
+        for partition in 0..source_partition_count {
+            let stored_offset = offset_store.get(mapping.mapping_id(), partition).await;
+            let start_offset = stored_offset
+                .map(Offset::Offset)
+                .unwrap_or_else(|| mapping.initial_offset.to_rdkafka_offset());
+
+            info!(
+                mapping = %mapping.mapping_id(),
+                partition,
+                start_offset = ?start_offset,
+                stored_offset = ?stored_offset,
+                "starting partition relay"
+            );
+
+            let task_config = TaskConfig::from_app_config(&config);
+            let task_mapping = mapping.clone();
+            let task_offsets = offset_store.clone();
+            let task_producer = producer.clone();
+            let task_shutdown = shutdown_rx.clone();
+            let task_in_flight_bytes = in_flight_bytes.clone();
+
+            join_set.spawn(async move {
+                run_partition_relay(
+                    task_config,
+                    task_mapping,
+                    partition,
+                    start_offset,
+                    task_offsets,
+                    task_producer,
+                    task_shutdown,
+                    task_in_flight_bytes,
+                )
+                .await
+            });
+        }
+    }
+
+    let shutdown_result = tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            info!("received shutdown signal");
+            Ok(())
+        }
+        task_result = join_set.join_next() => {
+            match task_result {
+                Some(Ok(Ok(()))) => {
+                    Err(anyhow!("a relay task exited unexpectedly"))
+                }
+                Some(Ok(Err(err))) => {
+                    Err(err.context("a relay task failed"))
+                }
+                Some(Err(err)) => {
+                    Err(anyhow!(err).context("a relay task panicked or was cancelled"))
+                }
+                None => {
+                    Err(anyhow!("no relay tasks were started"))
+                }
+            }
+        }
+    };
+
+    let _ = shutdown_tx.send(true);
+    let drain_result = drain_join_set(&mut join_set).await;
+
+    if let Err(err) = offset_flush_task.await {
+        error!(error = %err, "offset flush task failed during shutdown");
+    }
+
+    flush_offsets_on_exit(&offset_store).await;
+
+    info!("shutting down relay");
+
+    shutdown_result?;
+    drain_result
+}
+
+async fn drain_join_set(join_set: &mut JoinSet<Result<()>>) -> Result<()> {
+    let mut first_error = None;
+
+    while let Some(task_result) = join_set.join_next().await {
+        let task_error = match task_result {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err.context("a relay task failed during shutdown")),
+            Err(err) => {
+                Some(anyhow!(err).context("a relay task panicked or was cancelled during shutdown"))
+            }
+        };
+
+        if first_error.is_none() {
+            first_error = task_error;
+        }
+    }
+
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
