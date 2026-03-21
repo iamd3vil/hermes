@@ -68,6 +68,8 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
             "validated topic mapping"
         );
 
+        let task_config = TaskConfig::from_app_config(&config);
+
         for partition in 0..source_partition_count {
             let stored_offset = offset_store.get(mapping.mapping_id(), partition).await;
             let start_offset = stored_offset
@@ -82,7 +84,7 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
                 "starting partition relay"
             );
 
-            let task_config = TaskConfig::from_app_config(&config);
+            let task_config = task_config.clone();
             let task_mapping = mapping.clone();
             let task_offsets = offset_store.clone();
             let task_producer = producer.clone();

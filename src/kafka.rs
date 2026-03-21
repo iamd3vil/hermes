@@ -96,12 +96,7 @@ pub(crate) fn build_partition_consumer(
     );
     client_config.set(
         "client.id",
-        format!(
-            "{}-{}-p{}",
-            config.client_id,
-            mapping.sanitized_mapping_id(),
-            partition
-        ),
+        synthetic_group_id(&config.client_id, mapping, partition),
     );
     configure_manual_consumer(&mut client_config);
     client_config.set("enable.partition.eof", "false");

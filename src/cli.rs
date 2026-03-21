@@ -12,9 +12,7 @@ pub(crate) struct CliOptions {
 }
 
 impl CliOptions {
-    pub(crate) fn config_path(&self) -> String {
-        self.config
-            .clone()
-            .unwrap_or_else(|| DEFAULT_CONFIG_PATH.to_string())
+    pub(crate) fn config_path(&self) -> &str {
+        self.config.as_deref().unwrap_or(DEFAULT_CONFIG_PATH)
     }
 }

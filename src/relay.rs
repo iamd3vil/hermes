@@ -130,7 +130,7 @@ pub(crate) async fn run_partition_relay(
                 let owned_message = message.detach();
                 let permit = loop {
                     let acquire_permit = acquire_in_flight_bytes(
-                        in_flight_bytes.clone(),
+                        &in_flight_bytes,
                         estimate_message_size(&owned_message),
                         config.max_in_flight_bytes,
                     );
@@ -190,6 +190,7 @@ fn relay_message(
     async move {
         let mapping_id = target.mapping_id.as_str();
         let next_offset = message.offset() + 1;
+        let owned_headers = message.headers().map(clone_headers);
 
         loop {
             if *shutdown.borrow() {
@@ -209,8 +210,8 @@ fn relay_message(
             if let Some(timestamp) = kafka_timestamp(message.timestamp()) {
                 record = record.timestamp(timestamp);
             }
-            if let Some(headers) = message.headers() {
-                record = record.headers(clone_headers(headers));
+            if let Some(ref headers) = owned_headers {
+                record = record.headers(headers.clone());
             }
 
             let send_future = producer.send(record, queue_timeout);
@@ -289,12 +290,12 @@ async fn drain_next_delivery(
 }
 
 async fn acquire_in_flight_bytes(
-    budget: Arc<Semaphore>,
+    budget: &Arc<Semaphore>,
     message_size: u32,
     max_in_flight_bytes: u32,
 ) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
     let permits = message_size.max(1).min(max_in_flight_bytes);
-    budget.acquire_many_owned(permits).await
+    Arc::clone(budget).acquire_many_owned(permits).await
 }
 
 async fn persist_delivery_outcome(
