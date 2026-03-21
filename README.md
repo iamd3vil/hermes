@@ -251,6 +251,28 @@ Build locally:
 cargo build
 ```
 
+Or with `just`:
+
+```bash
+just build
+just test
+```
+
+Build a statically linked Linux binary with musl:
+
+```bash
+just build-static
+```
+
+This uses `cross`, so you do not need a local musl toolchain.
+
+Install `cross` and make sure Docker or Podman is available:
+
+```bash
+cargo install cross --git https://github.com/cross-rs/cross
+just build-static
+```
+
 Format locally:
 
 ```bash
