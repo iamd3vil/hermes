@@ -21,7 +21,7 @@ build-linux target="x86_64-unknown-linux-musl":
     if command -v x86_64-unknown-linux-musl-gcc >/dev/null 2>&1; then
         cc=x86_64-unknown-linux-musl-gcc
         cxx=x86_64-unknown-linux-musl-g++
-    elif command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
+    elif command -v x86_64-linux-musl-gcc >/dev/null 2>&1 && command -v x86_64-linux-musl-g++ >/dev/null 2>&1; then
         cc=x86_64-linux-musl-gcc
         cxx=x86_64-linux-musl-g++
     elif command -v musl-gcc >/dev/null 2>&1; then
