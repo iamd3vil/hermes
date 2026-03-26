@@ -20,6 +20,28 @@ pub struct KafkaEndpoint {
     pub bootstrap_servers: String,
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
+    pub backup_bootstrap_servers: Option<String>,
+    #[serde(default)]
+    pub backup_properties: Option<BTreeMap<String, String>>,
+}
+
+impl KafkaEndpoint {
+    pub fn resolve(&self, use_backup: bool) -> (&str, &BTreeMap<String, String>) {
+        if use_backup {
+            if let Some(backup_bootstrap_servers) = &self.backup_bootstrap_servers {
+                return (
+                    backup_bootstrap_servers.as_str(),
+                    self.backup_properties.as_ref().unwrap_or(&self.properties),
+                );
+            }
+        }
+
+        (&self.bootstrap_servers, &self.properties)
+    }
+
+    pub fn has_backup(&self) -> bool {
+        self.backup_bootstrap_servers.is_some()
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -66,6 +88,8 @@ pub struct RelayConfig {
     pub metadata_timeout_ms: u64,
     #[serde(default = "default_queue_timeout_ms")]
     pub queue_timeout_ms: u64,
+    #[serde(default = "default_failover_consecutive_errors")]
+    pub failover_consecutive_errors: u32,
 }
 
 impl Default for RelayConfig {
@@ -79,6 +103,7 @@ impl Default for RelayConfig {
             retry_backoff_ms: default_retry_backoff_ms(),
             metadata_timeout_ms: default_metadata_timeout_ms(),
             queue_timeout_ms: default_queue_timeout_ms(),
+            failover_consecutive_errors: default_failover_consecutive_errors(),
         }
     }
 }
@@ -146,6 +171,19 @@ impl AppConfig {
             self.relay.max_in_flight_bytes <= u32::MAX as usize,
             "relay.max_in_flight_bytes must be <= {}",
             u32::MAX
+        );
+        ensure!(
+            self.relay.failover_consecutive_errors > 0,
+            "relay.failover_consecutive_errors must be greater than 0"
+        );
+        ensure!(
+            !(self.source.backup_properties.is_some() && self.source.backup_bootstrap_servers.is_none()),
+            "source.backup_properties requires source.backup_bootstrap_servers"
+        );
+        ensure!(
+            !(self.destination.backup_properties.is_some()
+                && self.destination.backup_bootstrap_servers.is_none()),
+            "destination.backup_properties requires destination.backup_bootstrap_servers"
         );
 
         let mut mapping_ids = BTreeSet::new();
@@ -281,8 +319,13 @@ fn default_queue_timeout_ms() -> u64 {
     30_000
 }
 
+fn default_failover_consecutive_errors() -> u32 {
+    30
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -391,16 +434,187 @@ initial_offset = "earliest"
         );
     }
 
+    #[test]
+    fn kafka_endpoint_resolve_prefers_primary_when_backup_not_requested() {
+        let mut primary_properties = BTreeMap::new();
+        primary_properties.insert("security.protocol".to_string(), "SASL_SSL".to_string());
+
+        let mut backup_properties = BTreeMap::new();
+        backup_properties.insert("security.protocol".to_string(), "PLAINTEXT".to_string());
+
+        let endpoint = KafkaEndpoint {
+            bootstrap_servers: "primary:9092".to_string(),
+            backup_bootstrap_servers: Some("backup:9092".to_string()),
+            properties: primary_properties.clone(),
+            backup_properties: Some(backup_properties),
+        };
+
+        let (bootstrap, properties) = endpoint.resolve(false);
+        assert_eq!(bootstrap, "primary:9092");
+        assert_eq!(properties, &primary_properties);
+    }
+
+    #[test]
+    fn kafka_endpoint_resolve_uses_backup_properties_when_present() {
+        let mut primary_properties = BTreeMap::new();
+        primary_properties.insert("security.protocol".to_string(), "SASL_SSL".to_string());
+
+        let mut backup_properties = BTreeMap::new();
+        backup_properties.insert("security.protocol".to_string(), "PLAINTEXT".to_string());
+
+        let endpoint = KafkaEndpoint {
+            bootstrap_servers: "primary:9092".to_string(),
+            backup_bootstrap_servers: Some("backup:9092".to_string()),
+            properties: primary_properties,
+            backup_properties: Some(backup_properties.clone()),
+        };
+
+        let (bootstrap, properties) = endpoint.resolve(true);
+        assert_eq!(bootstrap, "backup:9092");
+        assert_eq!(properties, &backup_properties);
+    }
+
+    #[test]
+    fn kafka_endpoint_resolve_falls_back_to_primary_properties_for_backup() {
+        let mut primary_properties = BTreeMap::new();
+        primary_properties.insert("acks".to_string(), "all".to_string());
+
+        let endpoint = KafkaEndpoint {
+            bootstrap_servers: "primary:9092".to_string(),
+            backup_bootstrap_servers: Some("backup:9092".to_string()),
+            properties: primary_properties.clone(),
+            backup_properties: None,
+        };
+
+        let (bootstrap, properties) = endpoint.resolve(true);
+        assert_eq!(bootstrap, "backup:9092");
+        assert_eq!(properties, &primary_properties);
+    }
+
+    #[test]
+    fn kafka_endpoint_has_backup_reflects_backup_server_presence() {
+        let endpoint_with_backup = KafkaEndpoint {
+            bootstrap_servers: "primary:9092".to_string(),
+            backup_bootstrap_servers: Some("backup:9092".to_string()),
+            properties: Default::default(),
+            backup_properties: None,
+        };
+        assert!(endpoint_with_backup.has_backup());
+
+        let endpoint_without_backup = KafkaEndpoint {
+            bootstrap_servers: "primary:9092".to_string(),
+            backup_bootstrap_servers: None,
+            properties: Default::default(),
+            backup_properties: None,
+        };
+        assert!(!endpoint_without_backup.has_backup());
+    }
+
+    #[test]
+    fn validate_rejects_source_backup_properties_without_backup_bootstrap_servers() {
+        let mut config = sample_config(vec![TopicMapping {
+            name: None,
+            source_topic: "orders.raw".to_string(),
+            destination_topic: "orders.relayed".to_string(),
+            initial_offset: InitialOffset::Named(InitialOffsetKeyword::Earliest),
+            mapping_id: String::new(),
+            sanitized_mapping_id: String::new(),
+        }]);
+        config.populate_topic_mapping_ids();
+
+        let mut backup_props = BTreeMap::new();
+        backup_props.insert("compression.type".to_string(), "snappy".to_string());
+        config.source.backup_properties = Some(backup_props);
+        config.source.backup_bootstrap_servers = None;
+
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("source.backup_properties requires source.backup_bootstrap_servers"));
+    }
+
+    #[test]
+    fn validate_rejects_destination_backup_properties_without_backup_bootstrap_servers() {
+        let mut config = sample_config(vec![TopicMapping {
+            name: None,
+            source_topic: "orders.raw".to_string(),
+            destination_topic: "orders.relayed".to_string(),
+            initial_offset: InitialOffset::Named(InitialOffsetKeyword::Earliest),
+            mapping_id: String::new(),
+            sanitized_mapping_id: String::new(),
+        }]);
+        config.populate_topic_mapping_ids();
+
+        let mut backup_props = BTreeMap::new();
+        backup_props.insert("compression.type".to_string(), "snappy".to_string());
+        config.destination.backup_properties = Some(backup_props);
+        config.destination.backup_bootstrap_servers = None;
+
+        let error = config.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("destination.backup_properties requires destination.backup_bootstrap_servers")
+        );
+    }
+
+    #[test]
+    fn toml_parses_backup_fields_and_failover_threshold() {
+        let config_text = r#"
+[relay]
+failover_consecutive_errors = 11
+
+[source]
+bootstrap_servers = "source:9092"
+backup_bootstrap_servers = "source-backup:9092"
+[source.properties]
+"security.protocol" = "SASL_SSL"
+[source.backup_properties]
+"security.protocol" = "PLAINTEXT"
+
+[destination]
+bootstrap_servers = "destination:9092"
+backup_bootstrap_servers = "destination-backup:9092"
+
+[[topics]]
+source_topic = "orders.raw"
+destination_topic = "orders.relayed"
+initial_offset = "earliest"
+"#;
+
+        let mut config: AppConfig = toml::from_str(config_text).unwrap();
+        config.populate_topic_mapping_ids();
+        config.validate().unwrap();
+
+        assert_eq!(config.relay.failover_consecutive_errors, 11);
+        assert_eq!(
+            config.source.backup_bootstrap_servers.as_deref(),
+            Some("source-backup:9092")
+        );
+        assert_eq!(
+            config.destination.backup_bootstrap_servers.as_deref(),
+            Some("destination-backup:9092")
+        );
+        assert_eq!(
+            config.source
+                .backup_properties
+                .as_ref()
+                .and_then(|props| props.get("security.protocol"))
+                .map(String::as_str),
+            Some("PLAINTEXT")
+        );
+    }
+
     fn sample_config(topics: Vec<TopicMapping>) -> AppConfig {
         AppConfig {
             relay: RelayConfig::default(),
             source: KafkaEndpoint {
                 bootstrap_servers: "source:9092".to_string(),
                 properties: Default::default(),
+                backup_bootstrap_servers: None,
+                backup_properties: None,
             },
             destination: KafkaEndpoint {
                 bootstrap_servers: "destination:9092".to_string(),
                 properties: Default::default(),
+                backup_bootstrap_servers: None,
+                backup_properties: None,
             },
             topics,
         }
