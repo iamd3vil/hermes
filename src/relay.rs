@@ -29,18 +29,27 @@ pub(crate) struct TaskConfig {
     pub(crate) max_in_flight_bytes: u32,
     pub(crate) source_bootstrap_servers: String,
     pub(crate) source_properties: BTreeMap<String, String>,
+    pub(crate) failover_consecutive_errors: u32,
+    pub(crate) source_has_backup: bool,
+    pub(crate) destination_has_backup: bool,
     pub(crate) retry_backoff: Duration,
     pub(crate) queue_timeout: Timeout,
 }
 
 impl TaskConfig {
-    pub(crate) fn from_app_config(config: &AppConfig) -> Self {
+    pub(crate) fn from_app_config(config: &AppConfig, source_failed_over: bool) -> Self {
+        let (source_bootstrap_servers, source_properties) =
+            config.source.resolve(source_failed_over);
+
         Self {
             client_id: config.relay.client_id.clone(),
             max_in_flight_per_partition: config.relay.max_in_flight_per_partition,
             max_in_flight_bytes: config.relay.max_in_flight_bytes as u32,
-            source_bootstrap_servers: config.source.bootstrap_servers.clone(),
-            source_properties: config.source.properties.clone(),
+            source_bootstrap_servers: source_bootstrap_servers.to_string(),
+            source_properties: source_properties.clone(),
+            failover_consecutive_errors: config.relay.failover_consecutive_errors,
+            source_has_backup: config.source.has_backup(),
+            destination_has_backup: config.destination.has_backup(),
             retry_backoff: config.retry_backoff(),
             queue_timeout: Timeout::After(Duration::from_millis(config.relay.queue_timeout_ms)),
         }
@@ -306,5 +315,84 @@ async fn persist_delivery_outcome(
 ) {
     if let DeliveryOutcome::Acked(next_offset) = outcome {
         offset_store.set(mapping_id, partition, next_offset).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use crate::config::{AppConfig, KafkaEndpoint, RelayConfig};
+
+    use super::TaskConfig;
+
+    #[test]
+    fn task_config_from_app_config_uses_resolved_source_and_failover_fields() {
+        let mut source_properties = BTreeMap::new();
+        source_properties.insert("security.protocol".to_string(), "SASL_SSL".to_string());
+
+        let mut source_backup_properties = BTreeMap::new();
+        source_backup_properties.insert("security.protocol".to_string(), "PLAINTEXT".to_string());
+
+        let app_config = AppConfig {
+            relay: RelayConfig {
+                failover_consecutive_errors: 7,
+                ..RelayConfig::default()
+            },
+            source: KafkaEndpoint {
+                bootstrap_servers: "source-primary:9092".to_string(),
+                properties: source_properties,
+                backup_bootstrap_servers: Some("source-backup:9092".to_string()),
+                backup_properties: Some(source_backup_properties.clone()),
+            },
+            destination: KafkaEndpoint {
+                bootstrap_servers: "destination-primary:9092".to_string(),
+                properties: BTreeMap::new(),
+                backup_bootstrap_servers: Some("destination-backup:9092".to_string()),
+                backup_properties: None,
+            },
+            topics: vec![],
+        };
+
+        let task_config = TaskConfig::from_app_config(&app_config, true);
+
+        assert_eq!(task_config.source_bootstrap_servers, "source-backup:9092");
+        assert_eq!(task_config.source_properties, source_backup_properties);
+        assert_eq!(task_config.failover_consecutive_errors, 7);
+        assert!(task_config.source_has_backup);
+        assert!(task_config.destination_has_backup);
+    }
+
+    #[test]
+    fn task_config_from_app_config_uses_primary_source_when_not_failed_over() {
+        let mut source_properties = BTreeMap::new();
+        source_properties.insert("compression.type".to_string(), "lz4".to_string());
+
+        let app_config = AppConfig {
+            relay: RelayConfig {
+                offset_file: PathBuf::from("offsets.json"),
+                ..RelayConfig::default()
+            },
+            source: KafkaEndpoint {
+                bootstrap_servers: "source-primary:9092".to_string(),
+                properties: source_properties.clone(),
+                backup_bootstrap_servers: Some("source-backup:9092".to_string()),
+                backup_properties: None,
+            },
+            destination: KafkaEndpoint {
+                bootstrap_servers: "destination-primary:9092".to_string(),
+                properties: BTreeMap::new(),
+                backup_bootstrap_servers: None,
+                backup_properties: None,
+            },
+            topics: vec![],
+        };
+
+        let task_config = TaskConfig::from_app_config(&app_config, false);
+
+        assert_eq!(task_config.source_bootstrap_servers, "source-primary:9092");
+        assert_eq!(task_config.source_properties, source_properties);
+        assert!(!task_config.destination_has_backup);
     }
 }

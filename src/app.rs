@@ -28,12 +28,14 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
     let source_metadata_consumer = build_metadata_consumer(
         &config.source,
         &format!("{}-source-metadata", config.relay.client_id),
+        false,
     )?;
     let destination_metadata_consumer = build_metadata_consumer(
         &config.destination,
         &format!("{}-destination-metadata", config.relay.client_id),
+        false,
     )?;
-    let producer = build_producer(&config)?;
+    let producer = build_producer(&config, false)?;
 
     let mut join_set = JoinSet::new();
 
@@ -68,7 +70,7 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
             "validated topic mapping"
         );
 
-        let task_config = TaskConfig::from_app_config(&config);
+        let task_config = TaskConfig::from_app_config(&config, false);
 
         for partition in 0..source_partition_count {
             let stored_offset = offset_store.get(mapping.mapping_id(), partition).await;
