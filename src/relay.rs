@@ -38,7 +38,11 @@ pub(crate) struct TaskConfig {
 }
 
 impl TaskConfig {
-    pub(crate) fn from_app_config(config: &AppConfig, source_failed_over: bool) -> Self {
+    pub(crate) fn from_app_config(
+        config: &AppConfig,
+        source_failed_over: bool,
+        destination_failed_over: bool,
+    ) -> Self {
         let (source_bootstrap_servers, source_properties) =
             config.source.resolve(source_failed_over);
 
@@ -49,8 +53,8 @@ impl TaskConfig {
             source_bootstrap_servers: source_bootstrap_servers.to_string(),
             source_properties: source_properties.clone(),
             failover_consecutive_errors: config.relay.failover_consecutive_errors,
-            source_has_backup: config.source.has_backup(),
-            destination_has_backup: config.destination.has_backup(),
+            source_has_backup: config.source.has_backup() && !source_failed_over,
+            destination_has_backup: config.destination.has_backup() && !destination_failed_over,
             retry_backoff: config.retry_backoff(),
             queue_timeout: Timeout::After(Duration::from_millis(config.relay.queue_timeout_ms)),
         }
@@ -92,7 +96,7 @@ impl ConsecutiveErrorTracker {
 
     /// Records an error. Returns true if the threshold has been reached.
     fn record_error(&mut self) -> bool {
-        self.count += 1;
+        self.count = self.count.saturating_add(1);
         self.count >= self.threshold
     }
 
@@ -444,12 +448,14 @@ mod tests {
             topics: vec![],
         };
 
-        let task_config = TaskConfig::from_app_config(&app_config, true);
+        let task_config = TaskConfig::from_app_config(&app_config, true, false);
 
         assert_eq!(task_config.source_bootstrap_servers, "source-backup:9092");
         assert_eq!(task_config.source_properties, source_backup_properties);
         assert_eq!(task_config.failover_consecutive_errors, 7);
-        assert!(task_config.source_has_backup);
+        // source already failed over, so source_has_backup is false (can't fail over again)
+        assert!(!task_config.source_has_backup);
+        // destination has backup and hasn't failed over yet
         assert!(task_config.destination_has_backup);
     }
 
@@ -478,10 +484,13 @@ mod tests {
             topics: vec![],
         };
 
-        let task_config = TaskConfig::from_app_config(&app_config, false);
+        let task_config = TaskConfig::from_app_config(&app_config, false, false);
 
         assert_eq!(task_config.source_bootstrap_servers, "source-primary:9092");
         assert_eq!(task_config.source_properties, source_properties);
+        // source has backup and hasn't failed over
+        assert!(task_config.source_has_backup);
+        // destination has no backup
         assert!(!task_config.destination_has_backup);
     }
 

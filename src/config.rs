@@ -185,6 +185,18 @@ impl AppConfig {
                 && self.destination.backup_bootstrap_servers.is_none()),
             "destination.backup_properties requires destination.backup_bootstrap_servers"
         );
+        if let Some(ref servers) = self.source.backup_bootstrap_servers {
+            ensure!(
+                !servers.trim().is_empty(),
+                "source.backup_bootstrap_servers cannot be empty"
+            );
+        }
+        if let Some(ref servers) = self.destination.backup_bootstrap_servers {
+            ensure!(
+                !servers.trim().is_empty(),
+                "destination.backup_bootstrap_servers cannot be empty"
+            );
+        }
 
         let mut mapping_ids = BTreeSet::new();
         for mapping in &self.topics {
