@@ -10,10 +10,11 @@ use rdkafka::Offset;
 use rdkafka::message::{Message, OwnedMessage};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::util::Timeout;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{info, warn};
 
 use crate::config::{AppConfig, TopicMapping};
+use crate::failover::FailoverTarget;
 use crate::kafka::{
     build_partition_consumer, clone_headers, estimate_message_size, kafka_timestamp,
 };
@@ -73,6 +74,31 @@ impl RelayTarget {
 enum DeliveryOutcome {
     Acked(i64),
     Cancelled,
+    Failed,
+}
+
+struct ConsecutiveErrorTracker {
+    count: u32,
+    threshold: u32,
+}
+
+impl ConsecutiveErrorTracker {
+    fn new(threshold: u32) -> Self {
+        Self {
+            count: 0,
+            threshold,
+        }
+    }
+
+    /// Records an error. Returns true if the threshold has been reached.
+    fn record_error(&mut self) -> bool {
+        self.count += 1;
+        self.count >= self.threshold
+    }
+
+    fn reset(&mut self) {
+        self.count = 0;
+    }
 }
 
 pub(crate) async fn run_partition_relay(
@@ -84,22 +110,38 @@ pub(crate) async fn run_partition_relay(
     producer: FutureProducer,
     mut shutdown: watch::Receiver<bool>,
     in_flight_bytes: Arc<Semaphore>,
+    failover_tx: mpsc::Sender<FailoverTarget>,
 ) -> Result<()> {
     let consumer = build_partition_consumer(&config, &mapping, partition, start_offset)?;
     let mapping_id = mapping.mapping_id();
     let relay_target = Arc::new(RelayTarget::new(&mapping));
     let mut in_flight = FuturesOrdered::<DeliveryFuture>::new();
     let mut shutting_down = false;
+    let mut source_error_tracker =
+        ConsecutiveErrorTracker::new(config.failover_consecutive_errors);
 
     loop {
         while in_flight.len() >= config.max_in_flight_per_partition {
-            drain_next_delivery(mapping_id, partition, &offset_store, &mut in_flight).await?;
+            drain_next_delivery(
+                mapping_id,
+                partition,
+                &offset_store,
+                &mut in_flight,
+                &failover_tx,
+            )
+            .await?;
         }
 
         if shutting_down {
             match in_flight.next().await {
                 Some(outcome) => {
-                    persist_delivery_outcome(mapping_id, partition, &offset_store, outcome?).await;
+                    let outcome = outcome?;
+                    if check_delivery_for_failover(&outcome, &failover_tx) {
+                        return Err(anyhow!(
+                            "destination failover triggered after consecutive produce failures"
+                        ));
+                    }
+                    persist_delivery_outcome(mapping_id, partition, &offset_store, outcome).await;
                     continue;
                 }
                 None => {
@@ -119,12 +161,26 @@ pub(crate) async fn run_partition_relay(
                 }
             }
             delivery_result = next_delivery_outcome(&mut in_flight), if !in_flight.is_empty() => {
-                persist_delivery_outcome(mapping_id, partition, &offset_store, delivery_result?).await;
+                let outcome = delivery_result?;
+                if check_delivery_for_failover(&outcome, &failover_tx) {
+                    return Err(anyhow!("destination failover triggered after consecutive produce failures"));
+                }
+                persist_delivery_outcome(mapping_id, partition, &offset_store, outcome).await;
             }
             message = consumer.recv() => {
                 let message = match message {
-                    Ok(message) => message,
+                    Ok(message) => {
+                        source_error_tracker.reset();
+                        message
+                    }
                     Err(err) => {
+                        if source_error_tracker.record_error() && config.source_has_backup {
+                            let _ = failover_tx.try_send(FailoverTarget::Source);
+                            return Err(anyhow!(
+                                "source failover triggered after {} consecutive consumer errors",
+                                config.failover_consecutive_errors
+                            ));
+                        }
                         warn!(
                             mapping = %mapping_id,
                             partition,
@@ -156,7 +212,11 @@ pub(crate) async fn run_partition_relay(
                             }
                         }
                         delivery_result = next_delivery_outcome(&mut in_flight), if !in_flight.is_empty() => {
-                            persist_delivery_outcome(mapping_id, partition, &offset_store, delivery_result?).await;
+                            let outcome = delivery_result?;
+                            if check_delivery_for_failover(&outcome, &failover_tx) {
+                                return Err(anyhow!("destination failover triggered after consecutive produce failures"));
+                            }
+                            persist_delivery_outcome(mapping_id, partition, &offset_store, outcome).await;
                         }
                         permit_result = &mut acquire_permit => {
                             match permit_result {
@@ -178,6 +238,8 @@ pub(crate) async fn run_partition_relay(
                     owned_message,
                     config.queue_timeout,
                     config.retry_backoff,
+                    config.failover_consecutive_errors,
+                    config.destination_has_backup,
                     permit.expect("permit must exist when not shutting down"),
                     shutdown.clone(),
                 ));
@@ -193,6 +255,8 @@ fn relay_message(
     message: OwnedMessage,
     queue_timeout: Timeout,
     retry_backoff: Duration,
+    failover_consecutive_errors: u32,
+    destination_has_backup: bool,
     _byte_budget_permit: OwnedSemaphorePermit,
     mut shutdown: watch::Receiver<bool>,
 ) -> DeliveryFuture {
@@ -200,6 +264,7 @@ fn relay_message(
         let mapping_id = target.mapping_id.as_str();
         let next_offset = message.offset() + 1;
         let owned_headers = message.headers().map(clone_headers);
+        let mut consecutive_errors = 0_u32;
 
         loop {
             if *shutdown.borrow() {
@@ -248,6 +313,17 @@ fn relay_message(
                     return Ok(DeliveryOutcome::Acked(next_offset));
                 }
                 Some(Err((err, _owned_message))) => {
+                    consecutive_errors += 1;
+                    if destination_has_backup && consecutive_errors >= failover_consecutive_errors {
+                        warn!(
+                            mapping = %mapping_id,
+                            partition,
+                            offset = message.offset(),
+                            error = %err,
+                            "produce failed; failover threshold reached"
+                        );
+                        return Ok(DeliveryOutcome::Failed);
+                    }
                     warn!(
                         mapping = %mapping_id,
                         partition,
@@ -287,15 +363,28 @@ async fn drain_next_delivery(
     partition: i32,
     offset_store: &OffsetStore,
     in_flight: &mut FuturesOrdered<DeliveryFuture>,
+    failover_tx: &mpsc::Sender<FailoverTarget>,
 ) -> Result<()> {
-    persist_delivery_outcome(
-        mapping_id,
-        partition,
-        offset_store,
-        next_delivery_outcome(in_flight).await?,
-    )
-    .await;
+    let outcome = next_delivery_outcome(in_flight).await?;
+    if check_delivery_for_failover(&outcome, failover_tx) {
+        return Err(anyhow!(
+            "destination failover triggered after consecutive produce failures"
+        ));
+    }
+    persist_delivery_outcome(mapping_id, partition, offset_store, outcome).await;
     Ok(())
+}
+
+fn check_delivery_for_failover(
+    outcome: &DeliveryOutcome,
+    failover_tx: &mpsc::Sender<FailoverTarget>,
+) -> bool {
+    if matches!(outcome, DeliveryOutcome::Failed) {
+        let _ = failover_tx.try_send(FailoverTarget::Destination);
+        true
+    } else {
+        false
+    }
 }
 
 async fn acquire_in_flight_bytes(
@@ -325,7 +414,7 @@ mod tests {
 
     use crate::config::{AppConfig, KafkaEndpoint, RelayConfig};
 
-    use super::TaskConfig;
+    use super::{ConsecutiveErrorTracker, TaskConfig};
 
     #[test]
     fn task_config_from_app_config_uses_resolved_source_and_failover_fields() {
@@ -394,5 +483,32 @@ mod tests {
         assert_eq!(task_config.source_bootstrap_servers, "source-primary:9092");
         assert_eq!(task_config.source_properties, source_properties);
         assert!(!task_config.destination_has_backup);
+    }
+
+    #[test]
+    fn consecutive_error_tracker_reaches_threshold() {
+        let mut tracker = ConsecutiveErrorTracker::new(3);
+
+        assert!(!tracker.record_error());
+        assert!(!tracker.record_error());
+        assert!(tracker.record_error());
+        assert!(tracker.record_error());
+    }
+
+    #[test]
+    fn consecutive_error_tracker_reset_starts_from_zero() {
+        let mut tracker = ConsecutiveErrorTracker::new(2);
+
+        assert!(!tracker.record_error());
+        tracker.reset();
+        assert!(!tracker.record_error());
+        assert!(tracker.record_error());
+    }
+
+    #[test]
+    fn consecutive_error_tracker_threshold_one_triggers_immediately() {
+        let mut tracker = ConsecutiveErrorTracker::new(1);
+
+        assert!(tracker.record_error());
     }
 }

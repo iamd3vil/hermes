@@ -36,6 +36,7 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
         false,
     )?;
     let producer = build_producer(&config, false)?;
+    let (failover_tx, _failover_rx) = tokio::sync::mpsc::channel(1);
 
     let mut join_set = JoinSet::new();
 
@@ -92,6 +93,7 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
             let task_producer = producer.clone();
             let task_shutdown = shutdown_rx.clone();
             let task_in_flight_bytes = in_flight_bytes.clone();
+            let task_failover_tx = failover_tx.clone();
 
             join_set.spawn(async move {
                 run_partition_relay(
@@ -103,6 +105,7 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
                     task_producer,
                     task_shutdown,
                     task_in_flight_bytes,
+                    task_failover_tx,
                 )
                 .await
             });

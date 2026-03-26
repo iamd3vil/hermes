@@ -1,6 +1,7 @@
 mod app;
 mod cli;
 mod config;
+mod failover;
 mod kafka;
 mod offsets;
 mod relay;
