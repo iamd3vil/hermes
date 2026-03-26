@@ -1,0 +1,25 @@
+releases:
+    - name: "Release to github"
+      dist_folder: "./dist"
+      targets:
+          github:
+              owner: "iamd3vil"
+              repo: "hermes"
+      checksum:
+          algorithm: "sha256"
+      additional_files:
+          - "README.md"
+          - "hermes.toml.example"
+          - "hermes.fast.toml.example"
+      builds:
+          - command: "just build-linux"
+            artifact: "target/x86_64-unknown-linux-musl/release/hermes"
+            bin_name: "hermes"
+            archive_name: "hermes-{{ meta.tag }}-linux-x86_64"
+            archive_format: "tar_gz"
+            name: "Linux build"
+      changelog:
+          format: "github"
+          template: "changelog.tpl"
+          exclude:
+              - "^doc:"

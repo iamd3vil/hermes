@@ -16,11 +16,14 @@ use crate::relay::TaskConfig;
 pub(crate) fn build_metadata_consumer(
     endpoint: &KafkaEndpoint,
     group_id: &str,
+    use_backup: bool,
 ) -> Result<BaseConsumer> {
-    let mut client_config = base_client_config(&endpoint.bootstrap_servers);
+    let (bootstrap_servers, properties) = endpoint.resolve(use_backup);
+
+    let mut client_config = base_client_config(bootstrap_servers);
     client_config.set("group.id", group_id);
     configure_manual_consumer(&mut client_config);
-    apply_client_properties(&mut client_config, &endpoint.properties);
+    apply_client_properties(&mut client_config, properties);
 
     client_config
         .create()
@@ -54,29 +57,27 @@ pub(crate) fn fetch_partition_count(
     Ok(partition_count)
 }
 
-pub(crate) fn build_producer(config: &AppConfig) -> Result<FutureProducer> {
-    let mut client_config = base_client_config(&config.destination.bootstrap_servers);
+pub(crate) fn build_producer(
+    config: &AppConfig,
+    destination_failed_over: bool,
+) -> Result<FutureProducer> {
+    let (bootstrap_servers, properties) = config.destination.resolve(destination_failed_over);
+
+    let mut client_config = base_client_config(bootstrap_servers);
     client_config.set("client.id", &config.relay.client_id);
 
-    let idempotence_enabled = config
-        .destination
-        .properties
+    let idempotence_enabled = properties
         .get("enable.idempotence")
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
 
-    if !config.destination.properties.contains_key("acks") {
+    if !properties.contains_key("acks") {
         client_config.set("acks", "all");
     }
-    if !idempotence_enabled
-        && !config
-            .destination
-            .properties
-            .contains_key("max.in.flight.requests.per.connection")
-    {
+    if !idempotence_enabled && !properties.contains_key("max.in.flight.requests.per.connection") {
         client_config.set("max.in.flight.requests.per.connection", "1");
     }
 
-    apply_client_properties(&mut client_config, &config.destination.properties);
+    apply_client_properties(&mut client_config, properties);
 
     client_config
         .create()
