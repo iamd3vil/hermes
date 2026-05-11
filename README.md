@@ -279,10 +279,48 @@ Format locally:
 cargo fmt
 ```
 
+## Observability
+
+Hermes exposes a small HTTP server (default `127.0.0.1:9464`) with three
+endpoints:
+
+| Path       | Purpose                                                     |
+|------------|-------------------------------------------------------------|
+| `/metrics` | Prometheus text exposition of relay metrics                 |
+| `/healthz` | Liveness probe — `200` while the process is running         |
+| `/readyz`  | Readiness probe — `200` once all partition relay tasks have been spawned, `503` during startup/shutdown |
+
+Configure under `[relay]`:
+
+```toml
+metrics_enabled = true            # set false (or empty bind) to disable
+metrics_bind    = "127.0.0.1:9464"
+```
+
+Notable metrics (all prefixed `hermes_`):
+
+- `messages_consumed_total{mapping,partition}` / `_bytes_total`
+- `messages_produced_total{mapping,partition}` / `_bytes_total`
+- `produce_retries_total`, `produce_errors_total`, `produce_cancelled_total`
+- `consume_errors_total`, `metadata_fetch_errors_total{cluster}`
+- `in_flight_messages{mapping,partition}` and `in_flight_bytes_available`
+- `last_consumed_offset` / `last_persisted_offset` per partition
+- `offset_flushes_total{outcome}` + `offset_flush_latency_seconds` histogram
+- `produce_latency_seconds{mapping}` and `byte_budget_wait_seconds{mapping}` histograms
+- `ready` (0/1) and `partition_relay_tasks_running`
+
+Sample Prometheus scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: hermes
+    static_configs:
+      - targets: ["hermes-host:9464"]
+```
+
 ## Future improvements
 
-- metrics and health endpoints
-- dirty-flush metrics and flush logging
+- consumer lag gauges via periodic watermark fetches
 - integration tests with local Kafka containers
 - batching or backpressure tuning knobs
 - optional transactional or stronger delivery modes

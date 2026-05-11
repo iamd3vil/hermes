@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -66,6 +67,10 @@ pub struct RelayConfig {
     pub metadata_timeout_ms: u64,
     #[serde(default = "default_queue_timeout_ms")]
     pub queue_timeout_ms: u64,
+    #[serde(default = "default_metrics_enabled")]
+    pub metrics_enabled: bool,
+    #[serde(default = "default_metrics_bind")]
+    pub metrics_bind: String,
 }
 
 impl Default for RelayConfig {
@@ -79,7 +84,23 @@ impl Default for RelayConfig {
             retry_backoff_ms: default_retry_backoff_ms(),
             metadata_timeout_ms: default_metadata_timeout_ms(),
             queue_timeout_ms: default_queue_timeout_ms(),
+            metrics_enabled: default_metrics_enabled(),
+            metrics_bind: default_metrics_bind(),
         }
+    }
+}
+
+impl RelayConfig {
+    /// Parsed admin bind address, or `None` if metrics are disabled.
+    pub fn metrics_socket_addr(&self) -> Result<Option<SocketAddr>> {
+        if !self.metrics_enabled || self.metrics_bind.trim().is_empty() {
+            return Ok(None);
+        }
+        let addr: SocketAddr = self
+            .metrics_bind
+            .parse()
+            .with_context(|| format!("invalid relay.metrics_bind `{}`", self.metrics_bind))?;
+        Ok(Some(addr))
     }
 }
 
@@ -147,6 +168,8 @@ impl AppConfig {
             "relay.max_in_flight_bytes must be <= {}",
             u32::MAX
         );
+        // Validates that `metrics_bind` parses if metrics are enabled.
+        let _ = self.relay.metrics_socket_addr()?;
 
         let mut mapping_ids = BTreeSet::new();
         for mapping in &self.topics {
@@ -279,6 +302,14 @@ fn default_metadata_timeout_ms() -> u64 {
 
 fn default_queue_timeout_ms() -> u64 {
     30_000
+}
+
+fn default_metrics_enabled() -> bool {
+    true
+}
+
+fn default_metrics_bind() -> String {
+    "127.0.0.1:9464".to_string()
 }
 
 #[cfg(test)]

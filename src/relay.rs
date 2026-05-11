@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use futures::FutureExt;
@@ -17,6 +17,7 @@ use crate::config::{AppConfig, TopicMapping};
 use crate::kafka::{
     build_partition_consumer, clone_headers, estimate_message_size, kafka_timestamp,
 };
+use crate::metrics::Metrics;
 use crate::offsets::OffsetStore;
 use crate::shutdown::shutdown_requested;
 
@@ -62,10 +63,11 @@ impl RelayTarget {
 }
 
 enum DeliveryOutcome {
-    Acked(i64),
+    Acked { next_offset: i64, bytes: u64, latency: Duration },
     Cancelled,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_partition_relay(
     config: TaskConfig,
     mapping: TopicMapping,
@@ -75,22 +77,33 @@ pub(crate) async fn run_partition_relay(
     producer: FutureProducer,
     mut shutdown: watch::Receiver<bool>,
     in_flight_bytes: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
 ) -> Result<()> {
     let consumer = build_partition_consumer(&config, &mapping, partition, start_offset)?;
     let mapping_id = mapping.mapping_id();
     let relay_target = Arc::new(RelayTarget::new(&mapping));
     let mut in_flight = FuturesOrdered::<DeliveryFuture>::new();
     let mut shutting_down = false;
+    metrics.inc_relay_tasks();
+    let _task_guard = TaskGauge(metrics.clone());
 
     loop {
         while in_flight.len() >= config.max_in_flight_per_partition {
-            drain_next_delivery(mapping_id, partition, &offset_store, &mut in_flight).await?;
+            drain_next_delivery(mapping_id, partition, &offset_store, &metrics, &mut in_flight)
+                .await?;
         }
 
         if shutting_down {
             match in_flight.next().await {
                 Some(outcome) => {
-                    persist_delivery_outcome(mapping_id, partition, &offset_store, outcome?).await;
+                    persist_delivery_outcome(
+                        mapping_id,
+                        partition,
+                        &offset_store,
+                        &metrics,
+                        outcome?,
+                    )
+                    .await;
                     continue;
                 }
                 None => {
@@ -110,12 +123,13 @@ pub(crate) async fn run_partition_relay(
                 }
             }
             delivery_result = next_delivery_outcome(&mut in_flight), if !in_flight.is_empty() => {
-                persist_delivery_outcome(mapping_id, partition, &offset_store, delivery_result?).await;
+                persist_delivery_outcome(mapping_id, partition, &offset_store, &metrics, delivery_result?).await;
             }
             message = consumer.recv() => {
                 let message = match message {
                     Ok(message) => message,
                     Err(err) => {
+                        metrics.inc_consume_error(mapping_id, partition);
                         warn!(
                             mapping = %mapping_id,
                             partition,
@@ -128,10 +142,19 @@ pub(crate) async fn run_partition_relay(
                 };
 
                 let owned_message = message.detach();
+                let message_bytes = estimate_message_size(&owned_message);
+                metrics.record_message_consumed(
+                    mapping_id,
+                    partition,
+                    message_bytes as u64,
+                    owned_message.offset(),
+                );
+
+                let wait_start = Instant::now();
                 let permit = loop {
                     let acquire_permit = acquire_in_flight_bytes(
                         &in_flight_bytes,
-                        estimate_message_size(&owned_message),
+                        message_bytes,
                         config.max_in_flight_bytes,
                     );
                     tokio::pin!(acquire_permit);
@@ -147,7 +170,7 @@ pub(crate) async fn run_partition_relay(
                             }
                         }
                         delivery_result = next_delivery_outcome(&mut in_flight), if !in_flight.is_empty() => {
-                            persist_delivery_outcome(mapping_id, partition, &offset_store, delivery_result?).await;
+                            persist_delivery_outcome(mapping_id, partition, &offset_store, &metrics, delivery_result?).await;
                         }
                         permit_result = &mut acquire_permit => {
                             match permit_result {
@@ -157,43 +180,62 @@ pub(crate) async fn run_partition_relay(
                         }
                     }
                 };
+                metrics.observe_byte_budget_wait(mapping_id, wait_start.elapsed().as_secs_f64());
 
                 if shutting_down {
                     continue;
                 }
 
+                metrics.inc_in_flight(mapping_id, partition);
                 in_flight.push_back(relay_message(
                     producer.clone(),
                     relay_target.clone(),
                     partition,
                     owned_message,
+                    message_bytes as u64,
                     config.queue_timeout,
                     config.retry_backoff,
                     permit.expect("permit must exist when not shutting down"),
                     shutdown.clone(),
+                    metrics.clone(),
                 ));
             }
         }
     }
 }
 
+/// RAII guard that decrements the running-tasks gauge regardless of how the
+/// partition relay loop exits (return, ?, panic).
+struct TaskGauge(Arc<Metrics>);
+
+impl Drop for TaskGauge {
+    fn drop(&mut self) {
+        self.0.dec_relay_tasks();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn relay_message(
     producer: FutureProducer,
     target: Arc<RelayTarget>,
     partition: i32,
     message: OwnedMessage,
+    message_bytes: u64,
     queue_timeout: Timeout,
     retry_backoff: Duration,
     _byte_budget_permit: OwnedSemaphorePermit,
     mut shutdown: watch::Receiver<bool>,
+    metrics: Arc<Metrics>,
 ) -> DeliveryFuture {
     async move {
         let mapping_id = target.mapping_id.as_str();
         let next_offset = message.offset() + 1;
         let owned_headers = message.headers().map(clone_headers);
+        let started_at = Instant::now();
 
         loop {
             if *shutdown.borrow() {
+                metrics.inc_produce_cancelled(mapping_id, partition);
                 info!(mapping = %mapping_id, source_partition = partition, source_offset = message.offset(), "shutdown interrupted in-flight produce before ack");
                 return Ok(DeliveryOutcome::Cancelled);
             }
@@ -228,6 +270,7 @@ fn relay_message(
                 }
             } {
                 Some(Ok(delivery)) => {
+                    let latency = started_at.elapsed();
                     info!(
                         mapping = %mapping_id,
                         source_partition = partition,
@@ -236,9 +279,15 @@ fn relay_message(
                         destination_offset = delivery.offset,
                         "relayed message"
                     );
-                    return Ok(DeliveryOutcome::Acked(next_offset));
+                    return Ok(DeliveryOutcome::Acked {
+                        next_offset,
+                        bytes: message_bytes,
+                        latency,
+                    });
                 }
                 Some(Err((err, _owned_message))) => {
+                    metrics.inc_produce_error(mapping_id, partition);
+                    metrics.inc_produce_retry(mapping_id, partition);
                     warn!(
                         mapping = %mapping_id,
                         partition,
@@ -250,6 +299,7 @@ fn relay_message(
                         _ = tokio::time::sleep(retry_backoff) => {}
                         shutdown_result = shutdown.changed() => {
                             if shutdown_requested(shutdown_result, &shutdown) {
+                                metrics.inc_produce_cancelled(mapping_id, partition);
                                 info!(mapping = %mapping_id, source_partition = partition, source_offset = message.offset(), "shutdown interrupted in-flight produce retry");
                                 return Ok(DeliveryOutcome::Cancelled);
                             }
@@ -257,6 +307,7 @@ fn relay_message(
                     }
                 }
                 None => {
+                    metrics.inc_produce_cancelled(mapping_id, partition);
                     info!(mapping = %mapping_id, source_partition = partition, source_offset = message.offset(), "shutdown interrupted in-flight produce");
                     return Ok(DeliveryOutcome::Cancelled);
                 }
@@ -277,12 +328,14 @@ async fn drain_next_delivery(
     mapping_id: &str,
     partition: i32,
     offset_store: &OffsetStore,
+    metrics: &Metrics,
     in_flight: &mut FuturesOrdered<DeliveryFuture>,
 ) -> Result<()> {
     persist_delivery_outcome(
         mapping_id,
         partition,
         offset_store,
+        metrics,
         next_delivery_outcome(in_flight).await?,
     )
     .await;
@@ -302,9 +355,17 @@ async fn persist_delivery_outcome(
     mapping_id: &str,
     partition: i32,
     offset_store: &OffsetStore,
+    metrics: &Metrics,
     outcome: DeliveryOutcome,
 ) {
-    if let DeliveryOutcome::Acked(next_offset) = outcome {
+    metrics.dec_in_flight(mapping_id, partition);
+    if let DeliveryOutcome::Acked {
+        next_offset,
+        bytes,
+        latency,
+    } = outcome
+    {
         offset_store.set(mapping_id, partition, next_offset).await;
+        metrics.record_message_produced(mapping_id, partition, bytes, latency.as_secs_f64());
     }
 }

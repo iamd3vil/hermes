@@ -7,6 +7,10 @@ client_id = "hermes"
 retry_backoff_ms = 1000
 metadata_timeout_ms = 10000
 queue_timeout_ms = 30000
+# Prometheus /metrics + /healthz + /readyz HTTP endpoint.
+# Set metrics_enabled = false or metrics_bind = "" to disable.
+metrics_enabled = true
+metrics_bind = "127.0.0.1:9464"
 
 [source]
 bootstrap_servers = "source-kafka-1:9092,source-kafka-2:9092"
