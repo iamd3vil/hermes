@@ -7,6 +7,8 @@ client_id = "hermes-fast"
 retry_backoff_ms = 500
 metadata_timeout_ms = 10000
 queue_timeout_ms = 30000
+metrics_enabled = true
+metrics_bind = "127.0.0.1:9464"
 
 [source]
 bootstrap_servers = "source-kafka-1:9092,source-kafka-2:9092"

@@ -1,7 +1,9 @@
+mod admin;
 mod app;
 mod cli;
 mod config;
 mod kafka;
+mod metrics;
 mod offsets;
 mod relay;
 mod shutdown;

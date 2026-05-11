@@ -80,6 +80,20 @@ impl OffsetStore {
         }
     }
 
+    /// Iterates `(mapping_id, partition, next_offset)` for every tracked
+    /// partition. Used by the offset-flush task to update gauges after a
+    /// successful flush.
+    pub async fn snapshot(&self) -> Vec<(String, i32, i64)> {
+        let state = self.state.lock().await;
+        let mut out = Vec::new();
+        for (mapping_id, partitions) in &state.mappings {
+            for (partition, offset) in partitions {
+                out.push((mapping_id.clone(), *partition, *offset));
+            }
+        }
+        out
+    }
+
     pub async fn flush(&self) -> Result<()> {
         let (snapshot, snapshot_version) = {
             let state = self.state.lock().await;

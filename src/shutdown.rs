@@ -1,15 +1,17 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use tracing::error;
 
+use crate::metrics::Metrics;
 use crate::offsets::OffsetStore;
 
 pub(crate) fn spawn_offset_flush_task(
     offset_store: Arc<OffsetStore>,
     flush_interval: Duration,
     mut shutdown: watch::Receiver<bool>,
+    metrics: Arc<Metrics>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(flush_interval);
@@ -18,9 +20,7 @@ pub(crate) fn spawn_offset_flush_task(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if let Err(err) = offset_store.flush().await {
-                        error!(error = %err, "failed to flush offsets");
-                    }
+                    timed_flush(&offset_store, &metrics).await;
                 }
                 shutdown_result = shutdown.changed() => {
                     if shutdown_requested(shutdown_result, &shutdown) {
@@ -32,9 +32,28 @@ pub(crate) fn spawn_offset_flush_task(
     })
 }
 
-pub(crate) async fn flush_offsets_on_exit(offset_store: &OffsetStore) {
-    if let Err(err) = offset_store.flush().await {
-        error!(error = %err, "failed to flush offsets during shutdown");
+pub(crate) async fn flush_offsets_on_exit(offset_store: &OffsetStore, metrics: &Metrics) {
+    timed_flush(offset_store, metrics).await;
+}
+
+async fn timed_flush(offset_store: &OffsetStore, metrics: &Metrics) {
+    let started = Instant::now();
+    let result = offset_store.flush().await;
+    let latency = started.elapsed().as_secs_f64();
+
+    match &result {
+        Ok(()) => {
+            metrics.record_offset_flush(latency, true);
+            // Surface persisted offsets as gauges so dashboards/alerts can
+            // track replication progress without scraping the JSON file.
+            for (mapping_id, partition, next_offset) in offset_store.snapshot().await {
+                metrics.set_last_persisted_offset(&mapping_id, partition, next_offset);
+            }
+        }
+        Err(err) => {
+            metrics.record_offset_flush(latency, false);
+            error!(error = %err, "failed to flush offsets");
+        }
     }
 }
 

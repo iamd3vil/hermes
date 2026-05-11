@@ -1,13 +1,17 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow, ensure};
+use prometheus::Registry;
 use rdkafka::Offset;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
+use crate::admin;
 use crate::config::AppConfig;
 use crate::kafka::{build_metadata_consumer, build_producer, fetch_partition_count};
+use crate::metrics::Metrics;
 use crate::offsets::OffsetStore;
 use crate::relay::{TaskConfig, run_partition_relay};
 use crate::shutdown::{flush_offsets_on_exit, spawn_offset_flush_task};
@@ -17,14 +21,44 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
 
     info!(config = %config_path, "loaded relay configuration");
 
+    let registry = Arc::new(Registry::new());
+    let metrics = Arc::new(Metrics::new(registry.clone())?);
+    let ready = Arc::new(AtomicBool::new(false));
+
     let offset_store = Arc::new(OffsetStore::load(&config.relay.offset_file).await?);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let offset_flush_task = spawn_offset_flush_task(
         offset_store.clone(),
         config.offset_flush_interval(),
         shutdown_rx.clone(),
+        metrics.clone(),
     );
     let in_flight_bytes = Arc::new(Semaphore::new(config.relay.max_in_flight_bytes));
+
+    // Bind the admin listener synchronously so a port conflict (or other
+    // bind error) fails startup *before* relay tasks spawn and `ready` is
+    // set; otherwise scrapers/probes would silently miss the endpoints.
+    let admin_task = match config.relay.metrics_socket_addr()? {
+        Some(addr) => {
+            let listener = admin::bind(addr).await?;
+            let metrics = metrics.clone();
+            let in_flight_bytes = in_flight_bytes.clone();
+            let ready = ready.clone();
+            let shutdown = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                if let Err(err) =
+                    admin::serve(listener, metrics, in_flight_bytes, ready, shutdown).await
+                {
+                    error!(error = %err, "admin HTTP server exited with error");
+                }
+            }))
+        }
+        None => {
+            info!("metrics disabled; admin HTTP server not started");
+            None
+        }
+    };
+
     let source_metadata_consumer = build_metadata_consumer(
         &config.source,
         &format!("{}-source-metadata", config.relay.client_id),
@@ -42,12 +76,14 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
             &source_metadata_consumer,
             &mapping.source_topic,
             config.metadata_timeout(),
-        )?;
+        )
+        .inspect_err(|_| metrics.inc_metadata_fetch_error("source"))?;
         let destination_partition_count = fetch_partition_count(
             &destination_metadata_consumer,
             &mapping.destination_topic,
             config.metadata_timeout(),
-        )?;
+        )
+        .inspect_err(|_| metrics.inc_metadata_fetch_error("destination"))?;
 
         ensure!(
             destination_partition_count >= source_partition_count,
@@ -90,6 +126,7 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
             let task_producer = producer.clone();
             let task_shutdown = shutdown_rx.clone();
             let task_in_flight_bytes = in_flight_bytes.clone();
+            let task_metrics = metrics.clone();
 
             join_set.spawn(async move {
                 run_partition_relay(
@@ -101,11 +138,15 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
                     task_producer,
                     task_shutdown,
                     task_in_flight_bytes,
+                    task_metrics,
                 )
                 .await
             });
         }
     }
+
+    ready.store(true, Ordering::Release);
+    metrics.set_ready(true);
 
     let shutdown_result = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
@@ -130,6 +171,8 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
         }
     };
 
+    ready.store(false, Ordering::Release);
+    metrics.set_ready(false);
     let _ = shutdown_tx.send(true);
     let drain_result = drain_join_set(&mut join_set).await;
 
@@ -137,7 +180,13 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
         error!(error = %err, "offset flush task failed during shutdown");
     }
 
-    flush_offsets_on_exit(&offset_store).await;
+    if let Some(admin_task) = admin_task
+        && let Err(err) = admin_task.await
+    {
+        warn!(error = %err, "admin HTTP server task failed to join cleanly");
+    }
+
+    flush_offsets_on_exit(&offset_store, &metrics).await;
 
     info!("shutting down relay");
 
