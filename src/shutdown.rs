@@ -41,13 +41,19 @@ async fn timed_flush(offset_store: &OffsetStore, metrics: &Metrics) {
     let result = offset_store.flush().await;
     let latency = started.elapsed().as_secs_f64();
 
-    match &result {
-        Ok(()) => {
+    match result {
+        Ok(persisted) => {
             metrics.record_offset_flush(latency, true);
             // Surface persisted offsets as gauges so dashboards/alerts can
             // track replication progress without scraping the JSON file.
-            for (mapping_id, partition, next_offset) in offset_store.snapshot().await {
-                metrics.set_last_persisted_offset(&mapping_id, partition, next_offset);
+            // We update from the snapshot `flush()` actually wrote, not a
+            // post-flush live read, so a concurrent `set()` between the
+            // write and the gauge update cannot make this metric run ahead
+            // of what is durable on disk.
+            if let Some(persisted) = persisted {
+                for (mapping_id, partition, next_offset) in persisted {
+                    metrics.set_last_persisted_offset(&mapping_id, partition, next_offset);
+                }
             }
         }
         Err(err) => {

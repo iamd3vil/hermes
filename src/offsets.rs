@@ -80,25 +80,16 @@ impl OffsetStore {
         }
     }
 
-    /// Iterates `(mapping_id, partition, next_offset)` for every tracked
-    /// partition. Used by the offset-flush task to update gauges after a
-    /// successful flush.
-    pub async fn snapshot(&self) -> Vec<(String, i32, i64)> {
-        let state = self.state.lock().await;
-        let mut out = Vec::new();
-        for (mapping_id, partitions) in &state.mappings {
-            for (partition, offset) in partitions {
-                out.push((mapping_id.clone(), *partition, *offset));
-            }
-        }
-        out
-    }
-
-    pub async fn flush(&self) -> Result<()> {
+    /// Persists the current in-memory offsets to disk and returns exactly
+    /// what was written, so callers can update gauges from the durable
+    /// snapshot rather than a fresh post-flush read (which would race with
+    /// concurrent writers and overstate persisted progress). Returns `None`
+    /// when nothing was dirty and no I/O was performed.
+    pub async fn flush(&self) -> Result<Option<Vec<(String, i32, i64)>>> {
         let (snapshot, snapshot_version) = {
             let state = self.state.lock().await;
             if !state.dirty {
-                return Ok(());
+                return Ok(None);
             }
 
             (
@@ -126,12 +117,27 @@ impl OffsetStore {
                 )
             })?;
 
-        let mut state = self.state.lock().await;
-        if state.version == snapshot_version {
-            state.dirty = false;
+        {
+            let mut state = self.state.lock().await;
+            if state.version == snapshot_version {
+                state.dirty = false;
+            }
         }
 
-        Ok(())
+        // Flatten the just-persisted snapshot. This is what is durably on
+        // disk; any writes that landed after the clone above belong to a
+        // later version and will be exported by the next flush.
+        let persisted = snapshot
+            .mappings
+            .into_iter()
+            .flat_map(|(mapping_id, partitions)| {
+                partitions
+                    .into_iter()
+                    .map(move |(partition, offset)| (mapping_id.clone(), partition, offset))
+            })
+            .collect();
+
+        Ok(Some(persisted))
     }
 
     fn temp_path(&self) -> PathBuf {

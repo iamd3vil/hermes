@@ -18,5 +18,5 @@ use crate::cli::CliOptions;
 async fn main() -> Result<()> {
     let cli = CliOptions::parse_args_default_or_exit();
     telemetry::init_tracing();
-    app::run(&cli.config_path()).await
+    app::run(cli.config_path()).await
 }
