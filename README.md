@@ -117,6 +117,7 @@ Use `properties` for SASL, TLS, timeouts, or other cluster-specific settings.
 
 Hermes applies these defaults unless you override them in the corresponding properties table.
 
+- `[source.properties]` uses `"fetch.queue.backoff.ms" = "10"` to resume fetching promptly after the consumer queue fills.
 - `[destination.properties]` uses `"linger.ms" = "1"` to batch records briefly before sending. The alias `"queue.buffering.max.ms"` also overrides this default.
 
 For throughput tuning, producer-side properties such as `linger.ms`, `batch.num.messages`, and `batch.size`, plus consumer-side fetch properties such as `fetch.min.bytes` and `fetch.wait.max.ms`, can be passed through here.

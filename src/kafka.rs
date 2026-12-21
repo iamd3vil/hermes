@@ -106,6 +106,7 @@ pub(crate) fn build_partition_consumer(
     configure_manual_consumer(&mut client_config);
     client_config.set("enable.partition.eof", "false");
     client_config.set("auto.offset.reset", "error");
+    client_config.set("fetch.queue.backoff.ms", "10");
     apply_client_properties(&mut client_config, &config.source_properties);
 
     let consumer: StreamConsumer = client_config.create().with_context(|| {
