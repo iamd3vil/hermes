@@ -179,6 +179,8 @@ Supported `initial_offset` values:
 - `"latest"`
 - an absolute numeric offset such as `12345`
 
+If a checkpoint falls outside Kafka's retained range, Hermes stops by default. Check the source retention policy and the saved offset before restarting. To resume at the earliest available record, set `"auto.offset.reset" = "earliest"` under `[source.properties]`. Kafka cannot recover expired records. An explicit `"latest"` reset skips the remaining backlog.
+
 ## Offset file
 
 Offsets are stored in a local JSON file keyed by topic mapping and partition.

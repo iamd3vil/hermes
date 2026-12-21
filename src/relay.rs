@@ -7,6 +7,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesOrdered, StreamExt};
 use rdkafka::Offset;
+use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::message::{Message, OwnedMessage};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::util::Timeout;
@@ -125,6 +126,15 @@ pub(crate) async fn run_partition_relay(
                     Ok(message) => message,
                     Err(err) => {
                         metrics.inc_consume_error(mapping_id, partition);
+                        if matches!(
+                            err.rdkafka_error_code(),
+                            Some(RDKafkaErrorCode::AutoOffsetReset | RDKafkaErrorCode::OffsetOutOfRange)
+                        ) {
+                            return Err(anyhow!(
+                                "source offset out of range for {} partition {partition} (mapping {mapping_id}): {err}",
+                                mapping.source_topic
+                            ));
+                        }
                         warn!(
                             mapping = %mapping_id,
                             partition,
