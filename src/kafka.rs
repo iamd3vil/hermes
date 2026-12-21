@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{anyhow, ensure, Context, Result};
-use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
-use rdkafka::message::{Header, Headers, Message, OwnedHeaders, OwnedMessage, Timestamp};
-use rdkafka::producer::FutureProducer;
-use rdkafka::util::Timeout;
+use anyhow::{Context, Result, anyhow, ensure};
 use rdkafka::Offset;
 use rdkafka::TopicPartitionList;
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
+use rdkafka::message::{Header, Headers, Message, OwnedHeaders, Timestamp};
+use rdkafka::producer::FutureProducer;
+use rdkafka::util::Timeout;
 
-use crate::config::{synthetic_group_id, AppConfig, KafkaEndpoint, TopicMapping};
+use crate::config::{AppConfig, KafkaEndpoint, TopicMapping, synthetic_group_id};
 use crate::relay::TaskConfig;
 
 pub(crate) fn build_metadata_consumer(
@@ -129,7 +129,7 @@ pub(crate) fn build_partition_consumer(
     Ok(consumer)
 }
 
-pub(crate) fn estimate_message_size(message: &OwnedMessage) -> u32 {
+pub(crate) fn estimate_message_size(message: &impl Message) -> u32 {
     let mut size = message.payload().map_or(0usize, |payload| payload.len())
         + message.key().map_or(0usize, |key| key.len())
         + 16;

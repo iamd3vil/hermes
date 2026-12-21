@@ -100,7 +100,7 @@ initial_offset = "latest"
 - `offset_file`: local JSON file used to persist offsets
 - `flush_offsets_every_ms`: how often in-memory offsets are flushed to disk
 - `max_in_flight_per_partition`: max produced-but-uncommitted messages allowed per source partition relay
-- `max_in_flight_bytes`: global byte budget for detached in-flight messages across all partitions
+- `max_in_flight_bytes`: global byte budget for detached in-flight messages across all partitions. A record larger than the budget uses the whole budget until delivery or cancellation
 - `client_id`: base client identifier used for Kafka clients
 - `retry_backoff_ms`: retry delay after consumer receive errors and produce retry attempts
 - `metadata_timeout_ms`: timeout used when fetching topic metadata

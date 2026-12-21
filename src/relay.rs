@@ -141,24 +141,23 @@ pub(crate) async fn run_partition_relay(
                     }
                 };
 
-                let owned_message = message.detach();
-                let message_bytes = estimate_message_size(&owned_message);
+                let message_bytes = estimate_message_size(&message);
                 metrics.record_message_consumed(
                     mapping_id,
                     partition,
                     message_bytes as u64,
-                    owned_message.offset(),
+                    message.offset(),
                 );
 
                 let wait_start = Instant::now();
-                let permit = loop {
-                    let acquire_permit = acquire_in_flight_bytes(
-                        &in_flight_bytes,
-                        message_bytes,
-                        config.max_in_flight_bytes,
-                    );
-                    tokio::pin!(acquire_permit);
+                let acquire_permit = acquire_in_flight_bytes(
+                    &in_flight_bytes,
+                    message_bytes,
+                    config.max_in_flight_bytes,
+                );
+                tokio::pin!(acquire_permit);
 
+                let permit = loop {
                     tokio::select! {
                         biased;
 
@@ -186,6 +185,7 @@ pub(crate) async fn run_partition_relay(
                     continue;
                 }
 
+                let owned_message = message.detach();
                 metrics.inc_in_flight(mapping_id, partition);
                 in_flight.push_back(relay_message(
                     producer.clone(),
@@ -223,11 +223,12 @@ fn relay_message(
     message_bytes: u64,
     queue_timeout: Timeout,
     retry_backoff: Duration,
-    _byte_budget_permit: OwnedSemaphorePermit,
+    byte_budget_permit: OwnedSemaphorePermit,
     mut shutdown: watch::Receiver<bool>,
     metrics: Arc<Metrics>,
 ) -> DeliveryFuture {
     async move {
+        let _permit = byte_budget_permit;
         let mapping_id = target.mapping_id.as_str();
         let next_offset = message.offset() + 1;
         let owned_headers = message.headers().map(clone_headers);
