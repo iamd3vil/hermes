@@ -1,9 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use prometheus::Registry;
 use rdkafka::Offset;
+use rdkafka::consumer::Consumer;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -14,7 +15,7 @@ use crate::kafka::{build_metadata_consumer, build_producer, fetch_partition_coun
 use crate::metrics::Metrics;
 use crate::offsets::OffsetStore;
 use crate::relay::{TaskConfig, run_partition_relay};
-use crate::shutdown::{flush_offsets_on_exit, spawn_offset_flush_task};
+use crate::shutdown::{flush_offsets, flush_offsets_on_exit, spawn_offset_flush_task};
 
 pub(crate) async fn run(config_path: &str) -> Result<()> {
     let config = AppConfig::load(config_path).await?;
@@ -27,12 +28,6 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
 
     let offset_store = Arc::new(OffsetStore::load(&config.relay.offset_file).await?);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let offset_flush_task = spawn_offset_flush_task(
-        offset_store.clone(),
-        config.offset_flush_interval(),
-        shutdown_rx.clone(),
-        metrics.clone(),
-    );
     let in_flight_bytes = Arc::new(Semaphore::new(config.relay.max_in_flight_bytes));
 
     // Bind the admin listener synchronously so a port conflict (or other
@@ -69,7 +64,7 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
     )?;
     let producer = build_producer(&config)?;
 
-    let mut join_set = JoinSet::new();
+    let mut assignments = Vec::new();
 
     for mapping in &config.topics {
         let source_partition_count = fetch_partition_count(
@@ -104,45 +99,87 @@ pub(crate) async fn run(config_path: &str) -> Result<()> {
             "validated topic mapping"
         );
 
-        let task_config = TaskConfig::from_app_config(&config);
-
         for partition in 0..source_partition_count {
             let stored_offset = offset_store.get(mapping.mapping_id(), partition).await;
-            let start_offset = stored_offset
-                .map(Offset::Offset)
-                .unwrap_or_else(|| mapping.initial_offset.to_rdkafka_offset());
+            let start_offset = match stored_offset {
+                Some(offset) => Offset::Offset(offset),
+                None => match mapping.initial_offset.to_rdkafka_offset() {
+                    Offset::End => {
+                        let (_, high) = source_metadata_consumer
+                            .fetch_watermarks(
+                                &mapping.source_topic,
+                                partition,
+                                config.metadata_timeout(),
+                            )
+                            .inspect_err(|_| metrics.inc_metadata_fetch_error("source"))
+                            .with_context(|| {
+                                format!(
+                                    "failed to fetch watermarks for {} partition {}",
+                                    mapping.source_topic, partition
+                                )
+                            })?;
+                        ensure!(
+                            high >= 0,
+                            "invalid high watermark {high} for {} partition {}",
+                            mapping.source_topic,
+                            partition
+                        );
+                        offset_store
+                            .set(mapping.mapping_id(), partition, high)
+                            .await;
+                        Offset::Offset(high)
+                    }
+                    offset => offset,
+                },
+            };
 
-            info!(
-                mapping = %mapping.mapping_id(),
-                partition,
-                start_offset = ?start_offset,
-                stored_offset = ?stored_offset,
-                "starting partition relay"
-            );
-
-            let task_config = task_config.clone();
-            let task_mapping = mapping.clone();
-            let task_offsets = offset_store.clone();
-            let task_producer = producer.clone();
-            let task_shutdown = shutdown_rx.clone();
-            let task_in_flight_bytes = in_flight_bytes.clone();
-            let task_metrics = metrics.clone();
-
-            join_set.spawn(async move {
-                run_partition_relay(
-                    task_config,
-                    task_mapping,
-                    partition,
-                    start_offset,
-                    task_offsets,
-                    task_producer,
-                    task_shutdown,
-                    task_in_flight_bytes,
-                    task_metrics,
-                )
-                .await
-            });
+            assignments.push((mapping.clone(), partition, start_offset));
         }
+    }
+
+    flush_offsets(&offset_store, &metrics)
+        .await
+        .context("failed to persist initial offsets before starting relays")?;
+
+    let offset_flush_task = spawn_offset_flush_task(
+        offset_store.clone(),
+        config.offset_flush_interval(),
+        shutdown_rx.clone(),
+        metrics.clone(),
+    );
+
+    let task_config = TaskConfig::from_app_config(&config);
+    let mut join_set = JoinSet::new();
+
+    for (mapping, partition, start_offset) in assignments {
+        info!(
+            mapping = %mapping.mapping_id(),
+            partition,
+            start_offset = ?start_offset,
+            "starting partition relay"
+        );
+
+        let task_config = task_config.clone();
+        let task_offsets = offset_store.clone();
+        let task_producer = producer.clone();
+        let task_shutdown = shutdown_rx.clone();
+        let task_in_flight_bytes = in_flight_bytes.clone();
+        let task_metrics = metrics.clone();
+
+        join_set.spawn(async move {
+            run_partition_relay(
+                task_config,
+                mapping,
+                partition,
+                start_offset,
+                task_offsets,
+                task_producer,
+                task_shutdown,
+                task_in_flight_bytes,
+                task_metrics,
+            )
+            .await
+        });
     }
 
     ready.store(true, Ordering::Release);

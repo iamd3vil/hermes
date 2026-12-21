@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use tokio::sync::watch;
 use tracing::error;
 
@@ -32,11 +33,7 @@ pub(crate) fn spawn_offset_flush_task(
     })
 }
 
-pub(crate) async fn flush_offsets_on_exit(offset_store: &OffsetStore, metrics: &Metrics) {
-    timed_flush(offset_store, metrics).await;
-}
-
-async fn timed_flush(offset_store: &OffsetStore, metrics: &Metrics) {
+pub(crate) async fn flush_offsets(offset_store: &OffsetStore, metrics: &Metrics) -> Result<()> {
     let started = Instant::now();
     let result = offset_store.flush().await;
     let latency = started.elapsed().as_secs_f64();
@@ -55,11 +52,22 @@ async fn timed_flush(offset_store: &OffsetStore, metrics: &Metrics) {
                     metrics.set_last_persisted_offset(&mapping_id, partition, next_offset);
                 }
             }
+            Ok(())
         }
         Err(err) => {
             metrics.record_offset_flush(latency, false);
-            error!(error = %err, "failed to flush offsets");
+            Err(err)
         }
+    }
+}
+
+pub(crate) async fn flush_offsets_on_exit(offset_store: &OffsetStore, metrics: &Metrics) {
+    timed_flush(offset_store, metrics).await;
+}
+
+async fn timed_flush(offset_store: &OffsetStore, metrics: &Metrics) {
+    if let Err(err) = flush_offsets(offset_store, metrics).await {
+        error!(error = %err, "failed to flush offsets");
     }
 }
 
@@ -70,5 +78,47 @@ pub(crate) fn shutdown_requested(
     match shutdown_result {
         Ok(()) => *shutdown.borrow(),
         Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use prometheus::Registry;
+
+    use super::flush_offsets;
+    use crate::metrics::{self, Metrics};
+    use crate::offsets::OffsetStore;
+
+    #[tokio::test]
+    async fn flush_offsets_persists_snapshot_and_updates_metrics() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("hermes-flush-{}-{unique}", std::process::id()));
+        let path = dir.join("offsets.json");
+
+        let store = OffsetStore::load(&path).await.unwrap();
+        let registry = Arc::new(Registry::new());
+        let metrics = Metrics::new(registry.clone()).unwrap();
+
+        store.set("orders", 0, 42).await;
+        flush_offsets(&store, &metrics).await.unwrap();
+
+        let reloaded = OffsetStore::load(&path).await.unwrap();
+        assert_eq!(reloaded.get("orders", 0).await, Some(42));
+
+        let rendered = String::from_utf8(metrics::render(&registry).unwrap()).unwrap();
+        assert!(rendered.contains("hermes_offset_flushes_total{outcome=\"ok\"} 1"));
+        assert!(
+            rendered
+                .contains("hermes_last_persisted_offset{mapping=\"orders\",partition=\"0\"} 42")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
