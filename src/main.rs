@@ -14,6 +14,10 @@ use gumdrop::Options;
 
 use crate::cli::CliOptions;
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = CliOptions::parse_args_default_or_exit();
