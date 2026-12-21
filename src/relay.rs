@@ -63,7 +63,11 @@ impl RelayTarget {
 }
 
 enum DeliveryOutcome {
-    Acked { next_offset: i64, bytes: u64, latency: Duration },
+    Acked {
+        next_offset: i64,
+        bytes: u64,
+        latency: Duration,
+    },
     Cancelled,
 }
 
@@ -83,34 +87,25 @@ pub(crate) async fn run_partition_relay(
     let mapping_id = mapping.mapping_id();
     let relay_target = Arc::new(RelayTarget::new(&mapping));
     let mut in_flight = FuturesOrdered::<DeliveryFuture>::new();
-    let mut shutting_down = false;
+    let mut checkpoint_store = Some(offset_store.as_ref());
+    let mut shutting_down = *shutdown.borrow();
     metrics.inc_relay_tasks();
     let _task_guard = TaskGauge(metrics.clone());
 
     loop {
-        while in_flight.len() >= config.max_in_flight_per_partition {
-            drain_next_delivery(mapping_id, partition, &offset_store, &metrics, &mut in_flight)
-                .await?;
-        }
-
         if shutting_down {
-            match in_flight.next().await {
-                Some(outcome) => {
-                    persist_delivery_outcome(
-                        mapping_id,
-                        partition,
-                        &offset_store,
-                        &metrics,
-                        outcome?,
-                    )
-                    .await;
-                    continue;
-                }
-                None => {
-                    info!(mapping = %mapping_id, partition, "drained partition relay in-flight messages");
-                    return Ok(());
-                }
+            while let Some(outcome) = in_flight.next().await {
+                persist_delivery_outcome(
+                    mapping_id,
+                    partition,
+                    &mut checkpoint_store,
+                    &metrics,
+                    outcome?,
+                )
+                .await;
             }
+            info!(mapping = %mapping_id, partition, "drained partition relay in-flight messages");
+            return Ok(());
         }
 
         tokio::select! {
@@ -123,9 +118,9 @@ pub(crate) async fn run_partition_relay(
                 }
             }
             delivery_result = next_delivery_outcome(&mut in_flight), if !in_flight.is_empty() => {
-                persist_delivery_outcome(mapping_id, partition, &offset_store, &metrics, delivery_result?).await;
+                persist_delivery_outcome(mapping_id, partition, &mut checkpoint_store, &metrics, delivery_result?).await;
             }
-            message = consumer.recv() => {
+            message = consumer.recv(), if in_flight.len() < config.max_in_flight_per_partition => {
                 let message = match message {
                     Ok(message) => message,
                     Err(err) => {
@@ -169,7 +164,7 @@ pub(crate) async fn run_partition_relay(
                             }
                         }
                         delivery_result = next_delivery_outcome(&mut in_flight), if !in_flight.is_empty() => {
-                            persist_delivery_outcome(mapping_id, partition, &offset_store, &metrics, delivery_result?).await;
+                            persist_delivery_outcome(mapping_id, partition, &mut checkpoint_store, &metrics, delivery_result?).await;
                         }
                         permit_result = &mut acquire_permit => {
                             match permit_result {
@@ -235,14 +230,14 @@ fn relay_message(
         let started_at = Instant::now();
 
         loop {
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || shutdown.has_changed().is_err() {
                 metrics.inc_produce_cancelled(mapping_id, partition);
                 info!(mapping = %mapping_id, source_partition = partition, source_offset = message.offset(), "shutdown interrupted in-flight produce before ack");
                 return Ok(DeliveryOutcome::Cancelled);
             }
 
-            let mut record =
-                FutureRecord::<[u8], [u8]>::to(target.destination_topic.as_str()).partition(partition);
+            let mut record = FutureRecord::<[u8], [u8]>::to(target.destination_topic.as_str())
+                .partition(partition);
 
             if let Some(payload) = message.payload() {
                 record = record.payload(payload);
@@ -318,29 +313,13 @@ fn relay_message(
     .boxed()
 }
 
-async fn next_delivery_outcome(in_flight: &mut FuturesOrdered<DeliveryFuture>) -> Result<DeliveryOutcome> {
+async fn next_delivery_outcome(
+    in_flight: &mut FuturesOrdered<DeliveryFuture>,
+) -> Result<DeliveryOutcome> {
     match in_flight.next().await {
         Some(result) => result,
         None => Err(anyhow!("relay delivery queue unexpectedly ended")),
     }
-}
-
-async fn drain_next_delivery(
-    mapping_id: &str,
-    partition: i32,
-    offset_store: &OffsetStore,
-    metrics: &Metrics,
-    in_flight: &mut FuturesOrdered<DeliveryFuture>,
-) -> Result<()> {
-    persist_delivery_outcome(
-        mapping_id,
-        partition,
-        offset_store,
-        metrics,
-        next_delivery_outcome(in_flight).await?,
-    )
-    .await;
-    Ok(())
 }
 
 async fn acquire_in_flight_bytes(
@@ -355,18 +334,139 @@ async fn acquire_in_flight_bytes(
 async fn persist_delivery_outcome(
     mapping_id: &str,
     partition: i32,
-    offset_store: &OffsetStore,
+    checkpoint_store: &mut Option<&OffsetStore>,
     metrics: &Metrics,
     outcome: DeliveryOutcome,
 ) {
     metrics.dec_in_flight(mapping_id, partition);
-    if let DeliveryOutcome::Acked {
-        next_offset,
-        bytes,
-        latency,
-    } = outcome
-    {
-        offset_store.set(mapping_id, partition, next_offset).await;
-        metrics.record_message_produced(mapping_id, partition, bytes, latency.as_secs_f64());
+    match outcome {
+        DeliveryOutcome::Acked {
+            next_offset,
+            bytes,
+            latency,
+        } => {
+            if let Some(offset_store) = checkpoint_store.as_deref() {
+                offset_store.set(mapping_id, partition, next_offset).await;
+            }
+            metrics.record_message_produced(mapping_id, partition, bytes, latency.as_secs_f64());
+        }
+        DeliveryOutcome::Cancelled => {
+            checkpoint_store.take();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use futures::FutureExt;
+    use futures::stream::{FuturesOrdered, StreamExt};
+    use prometheus::Registry;
+    use tokio::sync::{Semaphore, oneshot};
+
+    use super::{
+        DeliveryFuture, DeliveryOutcome, acquire_in_flight_bytes, persist_delivery_outcome,
+    };
+    use crate::metrics::{Metrics, render};
+    use crate::offsets::OffsetStore;
+
+    #[tokio::test]
+    async fn pipelined_ack_cancel_ack_stops_checkpoint_and_releases_permits() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("hermes-relay-{}-{unique}", std::process::id()));
+        let offset_store = Arc::new(OffsetStore::load(dir.join("offsets.json")).await.unwrap());
+        let registry = Arc::new(Registry::new());
+        let metrics = Arc::new(Metrics::new(registry.clone()).unwrap());
+        let budget = Arc::new(Semaphore::new(100));
+        let mut in_flight = FuturesOrdered::<DeliveryFuture>::new();
+        let mut checkpoint_store = Some(offset_store.as_ref());
+
+        let third_finished = Arc::new(AtomicBool::new(false));
+        let (tx0, rx0) = oneshot::channel::<()>();
+        let (tx1, rx1) = oneshot::channel::<()>();
+
+        let p0 = acquire_in_flight_bytes(&budget, 30, 100).await.unwrap();
+        let p1 = acquire_in_flight_bytes(&budget, 30, 100).await.unwrap();
+        let p2 = acquire_in_flight_bytes(&budget, 30, 100).await.unwrap();
+        assert_eq!(budget.available_permits(), 10);
+
+        for _ in 0..3 {
+            metrics.inc_in_flight("orders", 0);
+        }
+        in_flight.push_back(
+            async move {
+                let _permit = p0;
+                rx0.await.unwrap();
+                Ok(DeliveryOutcome::Acked {
+                    next_offset: 1,
+                    bytes: 30,
+                    latency: Duration::ZERO,
+                })
+            }
+            .boxed(),
+        );
+        in_flight.push_back(
+            async move {
+                let _permit = p1;
+                rx1.await.unwrap();
+                Ok(DeliveryOutcome::Cancelled)
+            }
+            .boxed(),
+        );
+        let third_flag = third_finished.clone();
+        in_flight.push_back(
+            async move {
+                let _permit = p2;
+                third_flag.store(true, Ordering::SeqCst);
+                Ok(DeliveryOutcome::Acked {
+                    next_offset: 3,
+                    bytes: 30,
+                    latency: Duration::ZERO,
+                })
+            }
+            .boxed(),
+        );
+
+        // Polling while earlier deliveries are pending still polls later pipelined deliveries.
+        tokio::select! {
+            biased;
+            _ = in_flight.next() => panic!("first delivery should remain pending"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(third_finished.load(Ordering::SeqCst));
+        assert_eq!(budget.available_permits(), 40);
+
+        tx0.send(()).unwrap();
+        tx1.send(()).unwrap();
+        while let Some(outcome) = in_flight.next().await {
+            persist_delivery_outcome(
+                "orders",
+                0,
+                &mut checkpoint_store,
+                &metrics,
+                outcome.unwrap(),
+            )
+            .await;
+        }
+
+        assert_eq!(offset_store.get("orders", 0).await, Some(1));
+        assert_eq!(budget.available_permits(), 100);
+        let rendered = String::from_utf8(render(&registry).unwrap()).unwrap();
+        assert!(
+            rendered
+                .contains("hermes_messages_produced_total{mapping=\"orders\",partition=\"0\"} 2")
+        );
+        assert!(
+            rendered.contains("hermes_in_flight_messages{mapping=\"orders\",partition=\"0\"} 0")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

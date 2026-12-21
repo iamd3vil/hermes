@@ -28,11 +28,13 @@ For each partition:
 
 1. consume from the source topic partition and allow a bounded number of messages to be in flight
 2. produce each message to the matching destination topic partition asynchronously
-3. advance the in-memory next offset only after earlier produces for that partition are acknowledged
+3. advance the next offset only when the destination has acknowledged that record and all earlier records in the partition
 4. stop reading new messages when the per-partition or global in-flight limits are reached
 5. flush offsets to disk periodically
 
-If the process crashes after a successful produce but before the next offset flush, some messages may be replayed after restart. That can create duplicates, but it avoids losing acknowledged messages. On shutdown, Hermes stops consuming new messages, finishes whatever in-flight deliveries are already acknowledged, cancels unacknowledged retries so they are replayed on restart, and then performs a final offset flush.
+On shutdown, Hermes cancels outstanding retries and saves progress up to the first unacknowledged record in each partition. If the first of three records fails and the other two succeed, a restart replays all three. Consumers should tolerate duplicates.
+
+Multiple sends can be in flight per partition. Later records can reach Kafka while Hermes retries an earlier record. Set `max_in_flight_per_partition = 1` to prevent this at the cost of throughput.
 
 ## How it works
 
@@ -99,7 +101,7 @@ initial_offset = "latest"
 
 - `offset_file`: local JSON file used to persist offsets
 - `flush_offsets_every_ms`: how often in-memory offsets are flushed to disk
-- `max_in_flight_per_partition`: max produced-but-uncommitted messages allowed per source partition relay
+- `max_in_flight_per_partition`: maximum number of outstanding records per source partition
 - `max_in_flight_bytes`: global byte budget for detached in-flight messages across all partitions. A record larger than the budget uses the whole budget until delivery or cancellation
 - `client_id`: base client identifier used for Kafka clients
 - `retry_backoff_ms`: retry delay after consumer receive errors and produce retry attempts
@@ -115,7 +117,7 @@ Use `properties` for SASL, TLS, timeouts, or other cluster-specific settings.
 
 For throughput tuning, producer-side properties such as `linger.ms`, `batch.num.messages`, and `batch.size`, plus consumer-side fetch properties such as `fetch.min.bytes` and `fetch.wait.max.ms`, can be passed through here.
 
-By default, Hermes does not enable producer idempotence. When idempotence is off and you do not override it, Hermes sets `max.in.flight.requests.per.connection = 1` to preserve partition ordering across retries while still allowing async batching.
+Unless you enable producer idempotence or override the setting, Hermes sets `max.in.flight.requests.per.connection = 1`. This preserves order during retries inside `librdkafka`. Hermes can still retry a failed send separately, as described in [Delivery semantics](#delivery-semantics).
 
 ### Fast throughput example
 
@@ -162,7 +164,7 @@ destination_topic = "orders-replica"
 initial_offset = "earliest"
 ```
 
-This favors throughput over durability and latency. In particular, `acks = "1"` lowers destination durability compared with `acks = "all"`, `linger.ms = "50"` allows the producer to hold messages briefly to form larger batches, and `max.in.flight.requests.per.connection = "1"` keeps retry ordering safe without turning the relay loop back into a synchronous per-message producer.
+Here `acks = "1"` lets the leader acknowledge writes before replicas have copied them. The producer can wait up to 50 ms to form larger batches.
 
 ### `[[topics]]`
 
@@ -238,8 +240,7 @@ RUST_LOG=debug cargo run -- --config hermes.toml
 
 - Destination topics should usually be created ahead of time.
 - Destination topics must have at least as many partitions as source topics.
-- Messages can be duplicated after crashes because offsets flush periodically.
-- The default non-idempotent producer path keeps partition ordering safe by setting `max.in.flight.requests.per.connection = 1` unless you override it.
+- Messages can be duplicated after retries or restarts.
 - Message key, payload, timestamp, and headers are forwarded.
 - Offset persistence is local to the process host unless the offset file is placed on shared durable storage.
 
