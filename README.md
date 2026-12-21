@@ -115,6 +115,10 @@ initial_offset = "latest"
 
 Use `properties` for SASL, TLS, timeouts, or other cluster-specific settings.
 
+Hermes applies these defaults unless you override them in the corresponding properties table.
+
+- `[destination.properties]` uses `"linger.ms" = "1"` to batch records briefly before sending. The alias `"queue.buffering.max.ms"` also overrides this default.
+
 For throughput tuning, producer-side properties such as `linger.ms`, `batch.num.messages`, and `batch.size`, plus consumer-side fetch properties such as `fetch.min.bytes` and `fetch.wait.max.ms`, can be passed through here.
 
 Unless you enable producer idempotence or override the setting, Hermes sets `max.in.flight.requests.per.connection = 1`. This preserves order during retries inside `librdkafka`. Hermes can still retry a failed send separately, as described in [Delivery semantics](#delivery-semantics).

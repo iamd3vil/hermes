@@ -77,6 +77,11 @@ pub(crate) fn build_producer(config: &AppConfig) -> Result<FutureProducer> {
     }
 
     apply_client_properties(&mut client_config, &config.destination.properties);
+    if client_config.get("linger.ms").is_none()
+        && client_config.get("queue.buffering.max.ms").is_none()
+    {
+        client_config.set("linger.ms", "1");
+    }
 
     client_config
         .create()
