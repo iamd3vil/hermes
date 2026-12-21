@@ -16,20 +16,52 @@ metrics_bind = "127.0.0.1:9464"
 bootstrap_servers = "source-kafka-1:9092,source-kafka-2:9092"
 
 [source.properties]
-# security.protocol = "SASL_SSL"
-# sasl.mechanism = "SCRAM-SHA-512"
-# sasl.username = "source-user"
-# sasl.password = "source-password"
+# --- TLS: encryption only (no SASL) ---
+# "security.protocol" = "SSL"
+# "ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+# "ssl.endpoint.identification.algorithm" = "https"
+
+# --- TLS + SASL (encrypted + authenticated) ---
+# "security.protocol" = "SASL_SSL"
+# "sasl.mechanism" = "SCRAM-SHA-512"
+# "sasl.username" = "source-user"
+# "sasl.password" = "source-password"
+# "ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+
+# --- mTLS (mutual TLS) ---
+# "security.protocol" = "SSL"
+# "ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+# "ssl.certificate.location" = "/etc/hermes/client.crt"
+# "ssl.key.location" = "/etc/hermes/client.key"
+# "ssl.key.password" = "key-password"  # optional, if key is encrypted
+# "ssl.endpoint.identification.algorithm" = "https"
 
 [destination]
 bootstrap_servers = "destination-kafka-1:9092,destination-kafka-2:9092"
 
 [destination.properties]
-# security.protocol = "SASL_SSL"
-# sasl.mechanism = "SCRAM-SHA-512"
-# sasl.username = "destination-user"
-# sasl.password = "destination-password"
-# max.in.flight.requests.per.connection = "1"
+# --- TLS: encryption only (no SASL) ---
+# "security.protocol" = "SSL"
+# "ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+# "ssl.endpoint.identification.algorithm" = "https"
+
+# --- TLS + SASL (encrypted + authenticated) ---
+# "security.protocol" = "SASL_SSL"
+# "sasl.mechanism" = "SCRAM-SHA-512"
+# "sasl.username" = "destination-user"
+# "sasl.password" = "destination-password"
+# "ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+
+# --- mTLS (mutual TLS) ---
+# "security.protocol" = "SSL"
+# "ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+# "ssl.certificate.location" = "/etc/hermes/client.crt"
+# "ssl.key.location" = "/etc/hermes/client.key"
+# "ssl.key.password" = "key-password"  # optional, if key is encrypted
+# "ssl.endpoint.identification.algorithm" = "https"
+
+# --- Producer tuning (applies regardless of TLS) ---
+# "max.in.flight.requests.per.connection" = "1"
 
 [[topics]]
 name = "orders-replay"

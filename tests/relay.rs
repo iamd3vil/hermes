@@ -13,6 +13,14 @@ use tokio::time::sleep;
 const WAIT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(50);
 
+#[test]
+fn kafka_client_supports_tls_and_scram() {
+    ClientConfig::new()
+        .set("builtin.features", "ssl,sasl_scram")
+        .create_native_config()
+        .expect("Hermes requires librdkafka with TLS and SCRAM support");
+}
+
 /// Run: `HERMES_TEST_BROKER=127.0.0.1:9092 cargo test --test relay -- --ignored`
 #[tokio::test]
 #[ignore = "requires a disposable Kafka broker via HERMES_TEST_BROKER"]

@@ -14,6 +14,13 @@ metrics_bind = "127.0.0.1:9464"
 bootstrap_servers = "source-kafka-1:9092,source-kafka-2:9092"
 
 [source.properties]
+# --- TLS (uncomment and set security.protocol if using encrypted brokers) ---
+# "security.protocol" = "SSL"
+# "ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+# "ssl.endpoint.identification.algorithm" = "https"
+# "ssl.certificate.location" = "/etc/hermes/client.crt"    # for mTLS
+# "ssl.key.location" = "/etc/hermes/client.key"            # for mTLS
+
 "fetch.min.bytes" = "65536"
 "fetch.wait.max.ms" = "25"
 "queued.min.messages" = "100000"
@@ -23,6 +30,11 @@ bootstrap_servers = "source-kafka-1:9092,source-kafka-2:9092"
 bootstrap_servers = "destination-kafka-1:9092,destination-kafka-2:9092"
 
 [destination.properties]
+# --- TLS (uncomment and set security.protocol if using encrypted brokers) ---
+# "security.protocol" = "SSL"
+# "ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+# "ssl.endpoint.identification.algorithm" = "https"
+
 acks = "1"
 "max.in.flight.requests.per.connection" = "1"
 "linger.ms" = "50"

@@ -68,19 +68,19 @@ queue_timeout_ms = 30000
 bootstrap_servers = "source-kafka-1:9092,source-kafka-2:9092"
 
 [source.properties]
-# security.protocol = "SASL_SSL"
-# sasl.mechanism = "SCRAM-SHA-512"
-# sasl.username = "source-user"
-# sasl.password = "source-password"
+# "security.protocol" = "SASL_SSL"
+# "sasl.mechanism" = "SCRAM-SHA-512"
+# "sasl.username" = "source-user"
+# "sasl.password" = "source-password"
 
 [destination]
 bootstrap_servers = "destination-kafka-1:9092,destination-kafka-2:9092"
 
 [destination.properties]
-# security.protocol = "SASL_SSL"
-# sasl.mechanism = "SCRAM-SHA-512"
-# sasl.username = "destination-user"
-# sasl.password = "destination-password"
+# "security.protocol" = "SASL_SSL"
+# "sasl.mechanism" = "SCRAM-SHA-512"
+# "sasl.username" = "destination-user"
+# "sasl.password" = "destination-password"
 
 [[topics]]
 name = "orders-replay"
@@ -119,6 +119,48 @@ Hermes applies these defaults unless you override them in the corresponding prop
 
 - `[source.properties]` uses `"fetch.queue.backoff.ms" = "10"` to resume fetching promptly after the consumer queue fills.
 - `[destination.properties]` uses `"linger.ms" = "1"` to batch records briefly before sending. The alias `"queue.buffering.max.ms"` also overrides this default.
+
+### TLS configuration
+
+Hermes builds `librdkafka` with OpenSSL. Choose one configuration per endpoint. The examples use `[source.properties]`. Use `[destination.properties]` for the destination, which can have different credentials and certificates.
+
+Quote dotted keys so TOML treats each one as a single key. Set `"ssl.ca.location"` to a bundle containing the CA certificate you trust for the brokers. Keep hostname verification enabled and use broker names or IP addresses listed in their certificates.
+
+**TLS with server authentication**
+
+```toml
+[source.properties]
+"security.protocol" = "SSL"
+"ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+"ssl.endpoint.identification.algorithm" = "https"   # verify broker hostname
+```
+
+**TLS with SASL authentication**
+
+```toml
+[source.properties]
+"security.protocol" = "SASL_SSL"
+"sasl.mechanism" = "SCRAM-SHA-512"
+"sasl.username" = "hermes-user"
+"sasl.password" = "hermes-password"
+"ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+```
+
+**Mutual TLS (mTLS)**
+
+```toml
+[source.properties]
+"security.protocol" = "SSL"
+"ssl.ca.location" = "/etc/ssl/certs/ca-certificates.crt"
+"ssl.certificate.location" = "/etc/hermes/client.crt"
+"ssl.key.location" = "/etc/hermes/client.key"
+"ssl.key.password" = "key-password"           # omit if key is unencrypted
+"ssl.endpoint.identification.algorithm" = "https"
+```
+
+The full set of librdkafka SSL properties is documented at [github.com/confluentinc/librdkafka](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md).
+
+### Throughput tuning
 
 For throughput tuning, producer-side properties such as `linger.ms`, `batch.num.messages`, and `batch.size`, plus consumer-side fetch properties such as `fetch.min.bytes` and `fetch.wait.max.ms`, can be passed through here.
 
@@ -218,6 +260,8 @@ Optional arguments:
 ```
 
 ## Running
+
+Building from source requires a C toolchain, CMake, Make and Perl to compile librdkafka and the bundled OpenSSL.
 
 1. Copy the example config.
 2. Fill in your broker addresses, auth settings, and topic mappings.
